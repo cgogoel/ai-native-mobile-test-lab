@@ -35,9 +35,11 @@ finish steps 6 and 7, even if the test fails or you are interrupted:
    it if a step needs the screen.
 3. Rooted phone with instrumentation: `phonectl frida <phone>`.
 4. `capturectl start <phone> <label> --app <package-or-bundle-id>`
-   - **iPhone:** its WireGuard tunnel can't be switched remotely. Before
-     starting, ask the owner to switch the tunnel ON; after stopping, ask them
-     to switch it OFF (it has no internet otherwise).
+   - Check the phone's capture mode (`capturectl list` or `list_phones`).
+     **Access-point mode** (`ap ...`) needs nothing on the phone.
+   - **iPhone in WireGuard mode:** its tunnel can't be switched remotely.
+     Before starting, ask the owner to switch the tunnel ON; after stopping,
+     ask them to switch it OFF (it has no internet otherwise).
    - Use a short label without spaces, e.g. `chrome-baseline`.
 5. Run the test. Keep a short log of what you did and when.
 6. `capturectl stop <phone>`: prints the run folder and its files.
@@ -89,7 +91,8 @@ iPhone (`pymobiledevice3 ... --udid <UDID>` for lockdown services,
 - `traffic.har`: decrypted HTTP(S). Hosts contacted:
   `jq -r '.log.entries[].request.url' traffic.har | awk -F/ '{print $3}' | sort | uniq -c | sort -rn`
 - `flows.mitm`: same traffic, full fidelity (`mitmdump -nr flows.mitm`)
-- `device.pcap`: packets captured on the phone, when available. DNS lookups:
+- `device.pcap`: the phone's packets (captured on the access point in AP
+  mode, or on the phone in WireGuard mode, when available). DNS lookups:
   `tshark -r device.pcap -Y 'dns.flags.response==0' -T fields -e dns.qry.name | sort | uniq -c | sort -rn`.
   Decrypt TLS with `-o tls.keylog_file:sslkeys.log`.
 - `mitmdump.log`: TLS handshake failures for a host usually mean the app pins

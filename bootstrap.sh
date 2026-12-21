@@ -11,6 +11,8 @@
 #   --http            also serve the lab MCP server over HTTP on the Tailscale IP
 #   --resize-disk     grow the root LVM volume to use the whole disk
 #                     (Ubuntu's installer often leaves most of it unused)
+#   --wifi-ap         turn a USB Wi-Fi adapter into an isolated access point for
+#                     the phones (full PCAP for any phone, no VPN on the phone)
 #
 # Some steps can't be automated: signing in to Claude, approving Remote
 # Control, phone setup (USB debugging, root, trust prompts, CA install).
@@ -23,6 +25,7 @@ LAB_USER=claude
 WANT_TAILSCALE=0
 WANT_HTTP=0
 WANT_RESIZE=0
+WANT_AP=0
 MCP_PORT=8765
 
 while (($#)); do
@@ -31,6 +34,7 @@ while (($#)); do
     --tailscale) WANT_TAILSCALE=1 ;;
     --http) WANT_HTTP=1 ;;
     --resize-disk) WANT_RESIZE=1 ;;
+    --wifi-ap) WANT_AP=1 ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
@@ -247,6 +251,11 @@ if ((WANT_HTTP)); then
     sudo systemctl enable --now lab-mcp-http >/dev/null 2>&1
     note "http://$TS_IP:$MCP_PORT/mcp  (token: sudo -u $LAB_USER cat $LAB_HOME/.config/lab-mcp/token)"
   fi
+fi
+
+if ((WANT_AP)); then
+  step "Wi-Fi access point"
+  sudo bash "$REPO/scripts/setup-wifi-ap.sh" --lab-user "$LAB_USER"
 fi
 
 # ------------------------------------------------------------------ checklist

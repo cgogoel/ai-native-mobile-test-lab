@@ -111,11 +111,16 @@ def phones() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for r in conf_rows(CAPTURE_CONF):
         if len(r) >= 4:
-            out[r[0]] = {"name": r[0], "type": r[1], "serial": r[2], "wg_port": int(r[3]),
+            ap = r[3].startswith("ap:")
+            out[r[0]] = {"name": r[0], "type": r[1], "serial": r[2],
+                         "capture_mode": "ap" if ap else "wireguard",
+                         "ap_ip": r[3][3:] if ap else None,
+                         "wg_port": None if ap else int(r[3]) if r[3].isdigit() else None,
                          "power": "manual" if r[1] == "ios" else "none"}
     for r in conf_rows(DEVICES_CONF):
         if len(r) >= 2:
-            p = out.setdefault(r[0], {"name": r[0], "type": "android", "serial": r[1], "wg_port": None})
+            p = out.setdefault(r[0], {"name": r[0], "type": "android", "serial": r[1],
+                                      "capture_mode": None, "ap_ip": None, "wg_port": None})
             hard = len(r) >= 4 and r[2] != "-" and r[3] != "-"
             p["power"] = "hard" if hard else "soft"
     return out
@@ -266,8 +271,9 @@ mcp = FastMCP(
         "run_traffic_test: it starts the phone and the capture, runs your steps, "
         "and always stops both. For exploring, use start_phone, start_capture, "
         "the driving tools, then stop_capture and stop_phone - always stop both "
-        "when you finish. iPhone WireGuard tunnels must be switched on and off "
-        "by the person; tell them when. Never put tokens or personal data from "
+        "when you finish. Phones in 'wireguard' capture mode: iPhone tunnels must "
+        "be switched on and off by the person; tell them when. Phones in 'ap' mode "
+        "need nothing switched. Never put tokens or personal data from "
         "captures in replies: describe them instead."
     ),
 )
@@ -326,7 +332,7 @@ def start_capture(phone_name: str, label: str, app_id: str | None = None) -> str
     r = run(args, timeout=60)
     folder = r.stdout.strip().splitlines()[-1]
     note = ""
-    if p["type"] == "ios":
+    if p["type"] == "ios" and p.get("capture_mode") != "ap":
         note = " The person must switch the iPhone's WireGuard tunnel ON now."
     return f"capturing into {folder}.{note}"
 
@@ -341,7 +347,7 @@ def stop_capture(phone_name: str) -> dict[str, Any]:
     if folder and Path(folder).is_dir():
         res["run"] = Path(folder).name
         res["files"] = sorted(f.name for f in Path(folder).iterdir() if not f.name.endswith(".pid"))
-    if p["type"] == "ios":
+    if p["type"] == "ios" and p.get("capture_mode") != "ap":
         res["note"] = "Ask the person to switch the iPhone's WireGuard tunnel OFF."
     return res
 
@@ -693,7 +699,7 @@ def run_traffic_test(
     if folder and Path(folder).is_dir():
         (Path(folder) / "steps.json").write_text(json.dumps(log, indent=2))
         result["analysis"] = analyse(Path(folder))
-    if p["type"] == "ios":
+    if p["type"] == "ios" and p.get("capture_mode") != "ap":
         result["note"] = "Remind the person to switch the iPhone's WireGuard tunnel OFF."
     return result
 

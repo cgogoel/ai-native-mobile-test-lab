@@ -1,7 +1,0 @@
-captures/
-root/
-*.apk
-*.zip
-.claude/worktrees/
-devices.conf
-capture.conf

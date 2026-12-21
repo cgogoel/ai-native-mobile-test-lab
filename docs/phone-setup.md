@@ -78,10 +78,50 @@ UI automation (taps) on iOS needs WebDriverAgent built and signed in Xcode;
 it isn't part of this setup. On a stock iPhone, apps that pin certificates
 stay encrypted.
 
-## Traffic capture: WireGuard + mitmproxy
+## Traffic capture
+
+There are two capture modes, set per phone in `~/lab/capture.conf`:
+
+| | Access point (`ap:<ip>`) | WireGuard (`<port>`) |
+|---|---|---|
+| Needs | A USB Wi-Fi adapter with AP mode (e.g. ALFA AWUS036ACM, MT7612U) | Nothing extra |
+| PCAP | Every phone, captured on the box | Rooted Android (tcpdump) and iPhone only |
+| On the phone | Join the lab Wi-Fi | WireGuard app; iPhone tunnel switched by hand |
+| Apps that detect VPNs | Unaffected | May behave differently |
+
+Both need the mitmproxy CA on the phone to decrypt HTTPS.
+
+### Access-point mode
+
+1. Plug the adapter into a rear USB port and check it supports AP mode:
+   `iw list | grep -A12 'Supported interface modes'` should list `AP`.
+2. As your admin user: `sudo bash scripts/setup-wifi-ap.sh` (or
+   `bash bootstrap.sh --wifi-ap`). It creates the `lab-test` network on
+   `10.77.0.0/24`, isolated from your home network.
+   Passphrase: `sudo grep PASSPHRASE /etc/lab/ap.env`.
+3. On each phone: turn off mobile data and any WireGuard tunnel, and join
+   `lab-test`. Keep the phone's per-network private MAC (don't choose
+   "randomize every time").
+4. Give it a fixed IP. Find its MAC in `sudo tail /var/log/dnsmasq-lab.log`
+   (the `DHCPACK` line), then:
+   ```bash
+   echo 'dhcp-host=<mac>,<name>,10.77.0.11' | sudo tee -a /etc/lab/ap-hosts.conf
+   sudo systemctl restart dnsmasq
+   ```
+   Reconnect the phone's Wi-Fi.
+5. In `~/lab/capture.conf`, set the phone's 4th column to `ap:10.77.0.11`.
+6. Install the mitmproxy CA (see below; with the phone in AP mode, open
+   http://mitm.it during a capture).
+
+During a capture, the phone's web traffic (TCP 80/443) is redirected to its
+own mitmproxy, QUIC is blocked so apps fall back to TCP, and every packet is
+recorded on the access point. Outside a capture the phone has plain internet.
+
+### WireGuard mode
 
 Each phone gets its own WireGuard tunnel to the box (one port each,
-51820-51829). First run, as the lab user, with one `--mode` per phone:
+51820-51829). This is also the easiest way to install the mitmproxy CA, even
+for phones that will use AP mode. First run, as the lab user, with one `--mode` per phone:
 
 ```bash
 mitmweb --web-host 127.0.0.1 --web-port 8081 \

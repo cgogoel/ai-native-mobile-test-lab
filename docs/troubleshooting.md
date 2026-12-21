@@ -55,3 +55,17 @@ list is `PROTECTED_APPS` in `mcp/server.py`.
 **LM Studio can't start the server.** Run the `ssh -T -o BatchMode=yes ...`
 check from docs/mac-setup.md. It must print nothing and exit 0: no
 passphrase prompt, no host-key question.
+
+**hostapd starts and stops straight away.** Ubuntu's `hostapd@.service` is
+bound to the network device named after the `@` and reads
+`/etc/hostapd/<that name>.conf`, so the instance must be `hostapd@labap0`.
+setup-wifi-ap.sh does this. If 5 GHz still fails, try `--channel 40` or
+`--channel 6` (2.4 GHz).
+
+**A phone on the lab Wi-Fi gets a different IP.** It's using a new random
+MAC. Set its private-MAC option for `lab-test` to "per network" (not "every
+time") and update its `dhcp-host` line in `/etc/lab/ap-hosts.conf`.
+
+**`capturectl` says lab-ap-ctl isn't available.** As the lab user, run
+`sudo -n /usr/local/sbin/lab-ap-ctl status; echo $?`. A password prompt means
+the sudoers entry is missing (rerun setup-wifi-ap.sh); exit 0 means it's fine.

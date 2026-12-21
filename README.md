@@ -18,7 +18,7 @@ found.
                     │ phonectl · capturectl · adb · frida   │
                     │ pymobiledevice3 · mitmproxy · tshark  │
                     └───────┬───────────────────┬───────────┘
-                         USB│                   │WireGuard (per phone)
+                         USB│                   │lab Wi-Fi AP or WireGuard
                     Android phones, iPhone ─────┘ → mitmproxy → internet
 ```
 
@@ -37,7 +37,7 @@ capture and the phone. Each run gets a folder:
 ~/lab/captures/20261221-123155-pixel-chrome-mcp/
   traffic.har     decrypted HTTP(S)
   flows.mitm      full mitmproxy flows
-  device.pcap     packets captured on the phone (rooted Android, iPhone)
+  device.pcap     the phone's packets (on the box's Wi-Fi AP, or on the phone)
   sslkeys.log     TLS keys to decrypt device.pcap in Wireshark
   steps.json      what was done and when
   screens/        screenshots
@@ -61,7 +61,9 @@ Hardware: any small x86_64 or arm64 box (built on a Dell OptiPlex 3060 Micro,
    ([docs/mac-setup.md](docs/mac-setup.md)).
 
 bootstrap.sh is safe to re-run. Options: `--lab-user NAME`, `--tailscale`,
-`--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`.
+`--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`, `--wifi-ap`
+(isolated access point for the phones; needs a USB Wi-Fi adapter with AP
+mode, e.g. ALFA AWUS036ACM).
 
 Phone setup can't be fully automated: USB debugging and trust prompts,
 rooting (optional), WireGuard and the mitmproxy CA on each phone. The docs
@@ -74,7 +76,8 @@ walk through each step.
 | `bootstrap.sh` | One-command setup for a clean Ubuntu Server |
 | `mcp/server.py` | **lab-mcp**: the MCP server every agent uses (stdio or HTTP) |
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
-| `scripts/capturectl` | Per-phone capture runs: mitmproxy over WireGuard + on-phone PCAP |
+| `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
+| `scripts/setup-wifi-ap.sh`, `scripts/lab-ap-ctl` | Isolated Wi-Fi access point for the phones, and the root helper captures use |
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
 | `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
 | `system/` | udev rules, systemd units, AppArmor fix |
@@ -105,17 +108,22 @@ local models handle far more reliably than long tool chains).
   remove it if you'd rather approve those commands.
 - Nothing listens on the network except SSH, the WireGuard capture ports
   (LAN only), and optionally lab-mcp HTTP (Tailscale only, bearer token).
+- Phones on the lab access point reach the internet but not your home
+  network or each other. Captures use a root helper that the lab user can
+  only run with validated arguments.
 - Captures contain whatever the phones send, including credentials. They
   stay on the box; `CLAUDE.md` tells agents to describe sensitive values
   rather than copy them.
 
 ## Limits
 
-- **iPhone:** no UI automation (needs WebDriverAgent built in Xcode); the
+- **iPhone:** no UI automation yet (needs WebDriverAgent built in Xcode); the
   agent asks you to tap. On a stock iPhone, apps that pin certificates stay
-  encrypted. The WireGuard tunnel has to be switched by hand.
+  encrypted. In WireGuard mode its tunnel has to be switched by hand (not in
+  access-point mode).
 - **Stock Android:** most apps ignore user-installed CAs, so their HTTPS
-  stays encrypted. Root one phone for full visibility.
+  stays encrypted (the PCAP is still complete in access-point mode). Root one
+  phone for full visibility.
 - **Captures are device-wide:** background OS traffic is reported separately
   but not attributed per app.
 - **Hard power-off** needs a USB hub that uhubctl can switch
@@ -132,10 +140,11 @@ you are.
 
 ## Roadmap
 
+- iOS UI automation through WebDriverAgent (built and signed once on a Mac,
+  run from the box)
 - Mac companion app (manage the box and phones, start and watch tests)
 - `--json` output for phonectl/capturectl
 - Per-app traffic attribution on rooted Android
-- Wi-Fi access-point capture mode for full PCAP on stock phones
 
 ## License
 

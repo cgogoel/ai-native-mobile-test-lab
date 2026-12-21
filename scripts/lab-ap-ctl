@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# lab-ap-ctl - root helper for access-point captures. capturectl calls it via
+# sudo (the lab user may run only start/stop/status). Everything it's given is
+# checked: phone IPs must be on the AP subnet, ports in 8100-8299, and capture
+# files must be device.pcap inside the lab user's captures folder.
+#
+#   lab-ap-ctl start <phone-ip> <mitm-port> <path/to/device.pcap>
+#       redirect the phone's web traffic (TCP 80/443) to mitmproxy on <port>,
+#       block its QUIC (UDP 443) so apps fall back to TCP, and record all of
+#       its packets on the AP interface into <file> (owned by the lab user)
+#   lab-ap-ctl stop <phone-ip>
+#   lab-ap-ctl status
+
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "lab-ap-ctl: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "must run as root (via sudo)"
+[[ -f /etc/lab/ap.env ]] || die "no /etc/lab/ap.env - run setup-wifi-ap.sh"
+# shellcheck disable=SC1091
+. /etc/lab/ap.env
+LAB_USER=${LAB_USER:-claude}
+RUN=/run/lab-ap
+mkdir -p "$RUN"
+
+check_ip() {
+  local ip=$1 oct
+  [[ $ip =~ ^${AP_SUBNET//./\\.}\.([0-9]{1,3})$ ]] || die "$ip is not on the AP subnet $AP_SUBNET.0/24"
+  oct=${BASH_REMATCH[1]}
+  ((oct >= 2 && oct <= 254)) || die "bad address $ip"
+}
+check_port() {
+  if [[ ! $1 =~ ^[0-9]+$ ]] || (($1 < 8100 || $1 > 8299)); then die "port must be 8100-8299"; fi
+}
+check_file() {
+  local f=$1 dir root
+  [[ $(basename "$f") == device.pcap ]] || die "capture file must be named device.pcap"
+  dir=$(realpath -e "$(dirname "$f")" 2>/dev/null) || die "no such folder: $(dirname "$f")"
+  root=$(realpath -e "/home/$LAB_USER/lab/captures")
+  [[ $dir == "$root"/* ]] || die "capture file must be under $root"
+  [[ $(stat -c %U "$dir") == "$LAB_USER" ]] || die "$dir isn't owned by $LAB_USER"
+}
+
+delete_rules() {  # delete_rules <tag>
+  local chain h
+  for chain in capture capture_filter; do
+    while read -r h; do
+      [[ -n $h ]] && nft delete rule inet lab_ap "$chain" handle "$h"
+    done < <(nft -a list chain inet lab_ap "$chain" 2>/dev/null | awk -v t="\"$1\"" '$0 ~ t { print $NF }')
+  done
+}
+
+cmd_start() {
+  local ip=$1 port=$2 file=$3 tag
+  check_ip "$ip"; check_port "$port"; check_file "$file"
+  tag="lab-$ip"
+  [[ -f $RUN/$ip.pid ]] && kill -0 "$(cat "$RUN/$ip.pid")" 2>/dev/null && die "$ip is already being captured"
+  delete_rules "$tag"
+  nft add rule inet lab_ap capture ip saddr "$ip" tcp dport '{ 80, 443 }' redirect to ":$port" comment "\"$tag\""
+  nft add rule inet lab_ap capture_filter ip saddr "$ip" udp dport 443 reject comment "\"$tag\""
+  # tcpdump opens the file after dropping to the lab user, so it owns the file.
+  setsid -f bash -c 'echo $$ > "$0"; exec tcpdump -i "$1" -U -s 0 -w "$2" -Z "$3" host "$4"' \
+    "$RUN/$ip.pid" "$AP_IFACE" "$file" "$LAB_USER" "$ip" >"$RUN/$ip.log" 2>&1
+  local _
+  for _ in $(seq 1 30); do [[ -s $RUN/$ip.pid ]] && break; sleep 0.1; done
+  sleep 1
+  kill -0 "$(cat "$RUN/$ip.pid" 2>/dev/null)" 2>/dev/null || { delete_rules "$tag"; cat "$RUN/$ip.log" >&2; die "tcpdump didn't start"; }
+  echo "capturing $ip on $AP_IFACE (web traffic -> :$port)"
+}
+
+cmd_stop() {
+  local ip=$1 pid _
+  check_ip "$ip"
+  delete_rules "lab-$ip"
+  if [[ -f $RUN/$ip.pid ]]; then
+    pid=$(cat "$RUN/$ip.pid")
+    kill -INT "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+    kill -KILL "$pid" 2>/dev/null || true
+    rm -f "$RUN/$ip.pid"
+  fi
+  echo "stopped $ip"
+}
+
+cmd_status() {
+  local f ip
+  shopt -s nullglob
+  for f in "$RUN"/*.pid; do
+    ip=$(basename "$f" .pid)
+    if kill -0 "$(cat "$f")" 2>/dev/null; then echo "$ip capturing"; else echo "$ip stale"; fi
+  done
+  echo "redirect rules: $(nft list chain inet lab_ap capture 2>/dev/null | grep -c redirect || true)"
+}
+
+case ${1:-} in
+  start)  [[ $# -eq 4 ]] || die "usage: lab-ap-ctl start <ip> <port> <file>"; cmd_start "$2" "$3" "$4" ;;
+  stop)   [[ $# -eq 2 ]] || die "usage: lab-ap-ctl stop <ip>"; cmd_stop "$2" ;;
+  status) cmd_status ;;
+  *) die "usage: lab-ap-ctl start|stop|status" ;;
+esac
