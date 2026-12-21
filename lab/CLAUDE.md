@@ -22,6 +22,10 @@ enforce the lab's safety rules and always clean up.
   `open_url`, `ui_tree`, `tap_text`, `tap`, `type_text`, `swipe`,
   `press_key`, `dismiss_dialogs`, `screenshot`, and finally `stop_capture`
   and `stop_phone`. Always stop both.
+- To navigate by looking at the screen, use `screenshot_marked` (numbered
+  boxes on every element) then `tap_element <number>`. For a spot with no
+  element (custom-drawn UI), use `tap` with `units: "pixels"` and coordinates
+  read off the screenshot.
 - Drop to adb, pymobiledevice3, frida or tshark only for what the tools
   don't cover (see below).
 

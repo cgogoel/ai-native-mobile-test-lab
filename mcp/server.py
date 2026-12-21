@@ -213,7 +213,8 @@ def ui_elements(p: dict[str, Any]) -> list[dict[str, Any]]:
         if x2 <= x1 or y2 <= y1:
             continue
         els.append({"i": len(els), "text": text, "desc": desc, "id": rid,
-                    "clickable": clickable, "x": (x1 + x2) // 2, "y": (y1 + y2) // 2})
+                    "clickable": clickable, "x": (x1 + x2) // 2, "y": (y1 + y2) // 2,
+                    "box": [x1, y1, x2, y2]})
     return els
 
 
@@ -331,7 +332,8 @@ mcp = FastMCP(
         "the driving tools, then stop_capture and stop_phone - always stop both "
         "when you finish. Phones in 'wireguard' capture mode: iPhone tunnels must "
         "be switched on and off by the person; tell them when. Phones in 'ap' mode "
-        "need nothing switched. When analysing, read the 'notes' in analyse_run's "
+        "need nothing switched. To navigate by looking at the screen, use "
+        "screenshot_marked then tap_element <number>. When analysing, read the 'notes' in analyse_run's "
         "result: attribute third-party hosts using referred_by (leftover tabs and "
         "background apps are common), treat only client-side TLS failures as possible "
         "pinning, and don't call anything malicious without specific evidence. Say what "
@@ -576,7 +578,8 @@ def ios_elements(p: dict[str, Any]) -> list[dict[str, Any]]:
         if (label or name or value) and t in _IOS_TEXT_TYPES and visible and r.get("width", 0) > 0 and r.get("height", 0) > 0:
             els.append({"i": len(els), "type": t, "text": label or value, "desc": name if name != label else "",
                         "clickable": t in ("Button", "Link", "Cell", "Switch", "Tab", "TextField", "SearchField", "Icon"),
-                        "x": int(r["x"] + r["width"] / 2), "y": int(r["y"] + r["height"] / 2)})
+                        "x": int(r["x"] + r["width"] / 2), "y": int(r["y"] + r["height"] / 2),
+                        "box": [int(r["x"]), int(r["y"]), int(r["x"] + r["width"]), int(r["y"] + r["height"])]})
         for c in n.get("children") or []:
             walk(c)
 
@@ -659,6 +662,110 @@ def reset_safari(phone_name: str) -> str:
     return "Safari reset: " + " > ".join(done)
 
 
+_last_elements: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def elements_cached(p: dict[str, Any]) -> list[dict[str, Any]]:
+    els = elements(p)
+    _last_elements[p["name"]] = (time.time(), els)
+    return els
+
+
+def ios_scale(p: dict[str, Any]) -> float:
+    """Screenshot pixels per point on an iPhone (2 or 3)."""
+    try:
+        v = wda_http(p, "GET", "/wda/screen", timeout=10) or {}
+        sc = float(v.get("scale") or 0)
+        if sc > 0:
+            return sc
+    except LabError:
+        pass
+    return 3.0
+
+
+def capture_png(p: dict[str, Any]) -> bytes:
+    if p["type"] == "android":
+        data = subprocess.run(["adb", "-s", p["serial"], "exec-out", "screencap", "-p"],
+                              capture_output=True, timeout=30).stdout
+        if not data.startswith(b"\x89PNG"):
+            raise LabError("screenshot failed - is the phone on and unlocked?")
+        return data
+    if p.get("ap_ip") and wda_ready(p):
+        return base64.b64decode(wda_http(p, "GET", "/screenshot", timeout=60))
+    tmp = CAPTURES / f".shot-{p['name']}.png"
+    run(["pymobiledevice3", "developer", "dvt", "screenshot", str(tmp), "--tunnel", p["serial"]], timeout=60)
+    return tmp.read_bytes()
+
+
+def screen_path(phone_name: str, suffix: str = "") -> Path:
+    folder = active_run(phone_name)
+    out_dir = (folder / "screens") if folder else (CAPTURES / "screens")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / f"{phone_name}-{datetime.now():%Y%m%d-%H%M%S}{suffix}.png"
+
+
+def draw_marks(png: bytes, els: list[dict[str, Any]], scale: float) -> bytes:
+    import io
+
+    from PIL import Image as PILImage
+    from PIL import ImageDraw, ImageFont
+
+    img = PILImage.open(io.BytesIO(png)).convert("RGB")
+    d = ImageDraw.Draw(img)
+    size = max(14, img.width // 36)
+    font = ImageFont.load_default(size=size)
+    colours = [(230, 40, 40), (20, 110, 220), (0, 150, 70), (200, 100, 0), (150, 40, 180)]
+    for e in els:
+        x1, y1, x2, y2 = (int(v * scale) for v in e["box"])
+        c = colours[e["i"] % len(colours)]
+        lw = max(2, size // 7)
+        d.rectangle([x1, y1, x2, y2], outline=c, width=lw)
+        d.rectangle([x1 + lw, y1 + lw, x2 - lw, y2 - lw], outline=(255, 255, 255), width=max(1, lw // 2))
+        tag = str(e["i"])
+        tw = d.textlength(tag, font=font)
+        tx, ty = max(0, x1), max(0, y1 - size - 4) if y1 > size + 4 else y1
+        d.rectangle([tx, ty, tx + tw + 8, ty + size + 4], fill=c)
+        d.text((tx + 4, ty + 1), tag, fill=(255, 255, 255), font=font)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+@mcp.tool(structured_output=False)
+def screenshot_marked(phone_name: str):
+    """Screenshot with a numbered box around every element found on screen, plus the list of
+    those elements. Then call tap_element with a number - no coordinates needed. The best way
+    to navigate by looking at the screen."""
+    p = phone(phone_name)
+    png = capture_png(p)
+    els = elements_cached(p)
+    scale = ios_scale(p) if p["type"] == "ios" else 1.0
+    out = screen_path(phone_name, "-marked")
+    out.write_bytes(draw_marks(png, els, scale))
+    listing = "\n".join(
+        f"{e['i']}: {e.get('type', 'clickable' if e['clickable'] else 'text')} \"{e['text'] or e['desc']}\""
+        for e in els)
+    return [f"saved {out}\nElements (tap_element <number>):\n{listing or '(none found - use the image and tap)'}",
+            Image(path=out)]
+
+
+@mcp.tool()
+def tap_element(phone_name: str, number: int) -> str:
+    """Tap an element by its number from the latest screenshot_marked or ui_tree."""
+    p = phone(phone_name)
+    cached = _last_elements.get(phone_name)
+    if not cached:
+        raise LabError("call screenshot_marked (or ui_tree) first")
+    ts, els = cached
+    if time.time() - ts > 300:
+        raise LabError("the element list is over 5 minutes old - call screenshot_marked again")
+    match = next((e for e in els if e["i"] == number), None)
+    if not match:
+        raise LabError(f"no element {number} (0-{len(els) - 1})")
+    tap_at(p, match["x"], match["y"])
+    return f"tapped {number}: '{match['text'] or match['desc']}'"
+
+
 @mcp.tool()
 def start_wda(phone_name: str) -> str:
     """Start WebDriverAgent on an iPhone (needed for taps, typing and ui_tree; started automatically when used)."""
@@ -693,37 +800,35 @@ def open_url(phone_name: str, url: str) -> str:
 
 @mcp.tool(structured_output=False)
 def screenshot(phone_name: str):
-    """Take a screenshot. Saved into the active run folder (or captures/screens) and returned as an image."""
+    """Take a screenshot. Saved into the active run folder (or captures/screens) and returned as an
+    image. To act on what you see, screenshot_marked + tap_element is easier than coordinates."""
     p = phone(phone_name)
-    folder = active_run(phone_name)
-    out_dir = (folder / "screens") if folder else (CAPTURES / "screens")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{phone_name}-{datetime.now():%Y%m%d-%H%M%S}.png"
-    if p["type"] == "android":
-        data = subprocess.run(["adb", "-s", p["serial"], "exec-out", "screencap", "-p"],
-                              capture_output=True, timeout=30).stdout
-        if not data.startswith(b"\x89PNG"):
-            raise LabError("screenshot failed - is the phone on and unlocked?")
-        out.write_bytes(data)
-    elif p.get("ap_ip") and wda_ready(p):
-        out.write_bytes(base64.b64decode(wda_http(p, "GET", "/screenshot", timeout=60)))
-    else:
-        run(["pymobiledevice3", "developer", "dvt", "screenshot", str(out), "--tunnel", p["serial"]], timeout=60)
-    note = " (iPhone: tap using ui_tree's x/y, which are in points, not these pixels)" if p["type"] == "ios" else ""
+    out = screen_path(phone_name)
+    out.write_bytes(capture_png(p))
+    note = ""
+    if p["type"] == "ios":
+        note = (f" (iPhone: this image is {ios_scale(p):g}x points; to tap a spot in it, "
+                f"use tap with units='pixels')")
     return [f"saved {out}{note}", Image(path=out)]
 
 
 @mcp.tool()
 def ui_tree(phone_name: str) -> list[dict[str, Any]]:
-    """List the visible text, labels and buttons on screen with their tap coordinates (Android pixels, iPhone points)."""
-    return elements(phone(phone_name))
+    """List the visible text, labels and buttons on screen with their tap coordinates (Android pixels,
+    iPhone points). Each has a number 'i' usable with tap_element."""
+    return elements_cached(phone(phone_name))
 
 
 @mcp.tool()
-def tap(phone_name: str, x: int, y: int) -> str:
-    """Tap the screen at coordinates from ui_tree (Android: pixels, also from a screenshot; iPhone: points)."""
-    tap_at(phone(phone_name), x, y)
-    return f"tapped {x},{y}"
+def tap(phone_name: str, x: int, y: int, units: Literal["points", "pixels"] = "points") -> str:
+    """Tap at coordinates. Use units='pixels' for a spot picked from a screenshot image, 'points'
+    (default) for coordinates from ui_tree. On Android the two are the same."""
+    p = phone(phone_name)
+    if p["type"] == "ios" and units == "pixels":
+        sc = ios_scale(p)
+        x, y = int(round(x / sc)), int(round(y / sc))
+    tap_at(p, x, y)
+    return f"tapped {x},{y}" + (" (points)" if p["type"] == "ios" else "")
 
 
 @mcp.tool()
@@ -731,7 +836,7 @@ def tap_text(phone_name: str, text: str, exact: bool = False) -> str:
     """Tap the first on-screen element whose text or label contains the given text."""
     p = phone(phone_name)
     want = text.strip().lower()
-    for e in elements(p):
+    for e in elements_cached(p):
         for cand in (e["text"], e["desc"]):
             c = cand.lower()
             if c and ((c == want) if exact else (want in c)):

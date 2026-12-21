@@ -89,7 +89,9 @@ walk through each step.
 `list_phones`, `start_phone`, `stop_phone`, `start_frida`, `start_capture`,
 `stop_capture`, `capture_status`, `launch_app`, `stop_app`, `reset_app`,
 `list_apps`, `open_url`, `screenshot` (returned as an image),
-`ui_tree`, `tap`, `tap_text`, `type_text`, `press_key`, `swipe`,
+`ui_tree`, `screenshot_marked` + `tap_element` (numbered boxes on the
+screenshot, so a model navigates by number, not coordinates), `tap`,
+`tap_text`, `type_text`, `press_key`, `swipe`,
 `dismiss_dialogs` (declines permission prompts), `start_wda`, `reset_safari`, `wait`, `list_runs`, `analyse_run` (hosts with the pages that referred them; client- vs
 server-side TLS failures), `read_run_file`,
 `write_summary`, and `run_traffic_test` (a whole test in one call, which
