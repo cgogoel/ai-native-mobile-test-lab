@@ -604,62 +604,164 @@ def tap_at(p: dict[str, Any], x: int, y: int) -> None:
         ios_tap(p, x, y)
 
 
-def ios_find_tap(p: dict[str, Any], labels: list[str], swipes: int = 0, buttons_only: bool = False) -> str | None:
-    """Tap the first element whose text/label equals one of labels (case-insensitive),
-    scrolling down up to `swipes` times to find it. Returns the label tapped, or None."""
-    want = [w.lower() for w in labels]
-    sid = wda_session(p)
-    for attempt in range(swipes + 1):
-        for e in ios_elements(p):
-            if buttons_only and e["type"] not in ("Button", "Cell"):
+def wda_find(p: dict[str, Any], sid: str, predicate: str) -> list[str]:
+    """Element ids matching an NSPredicate, found by WebDriverAgent itself (fast:
+    no full screen dump)."""
+    v = wda_http(p, "POST", f"/session/{sid}/elements", {"using": "predicate string", "value": predicate}) or []
+    ids = []
+    for e in v if isinstance(v, list) else []:
+        eid = e.get("ELEMENT") or e.get("element-6066-11e4-a52e-4f735466cecf")
+        if eid:
+            ids.append(eid)
+    return ids
+
+
+def wda_swipe_up(p: dict[str, Any], sid: str) -> None:
+    r = wda_http(p, "GET", f"/session/{sid}/window/size") or {}
+    w, h = int(r.get("width", 375)), int(r.get("height", 667))
+    wda_http(p, "POST", f"/session/{sid}/wda/dragfromtoforduration",
+             {"fromX": w // 2, "fromY": int(h * 0.8), "toX": w // 2, "toY": int(h * 0.2), "duration": 0.2})
+    time.sleep(0.5)
+
+
+def label_pred(labels: list[str], types: str) -> str:
+    quoted = ", ".join("'" + x.replace("'", "\\'") + "'" for x in labels)
+    return f"(label IN {{{quoted}}} OR name IN {{{quoted}}}) AND type IN {{{types}}}"
+
+
+def wda_tap_label(p: dict[str, Any], sid: str, labels: list[str],
+                  types: str = "'XCUIElementTypeCell', 'XCUIElementTypeButton', "
+                               "'XCUIElementTypeStaticText', 'XCUIElementTypeOther'",
+                  expect: str | None = None, verify: bool = True) -> str | None:
+    """One attempt: tap an element whose label or name is one of labels. Visible matches are
+    tried first; then off-screen ones (iOS scrolls a list row into view when it's tapped).
+    Returns the label tapped, or None."""
+    pred = label_pred(labels, types)
+    visible = wda_find(p, sid, pred + " AND visible == 1")
+    others = [i for i in wda_find(p, sid, pred) if i not in visible][:2]
+    for eid in visible + others:
+        try:
+            label = wda_http(p, "GET", f"/session/{sid}/element/{eid}/attribute/label", timeout=10)
+        except LabError:
+            label = None
+        try:
+            wda_http(p, "POST", f"/session/{sid}/element/{eid}/click", timeout=15)
+        except LabError:
+            continue
+        time.sleep(1.2)
+        if verify:
+            # The tap worked if the next screen's item is there, or the tapped item is gone.
+            # (iOS keeps the previous page in the element list, so "still present" alone
+            # doesn't mean the tap failed when the next screen has appeared.)
+            moved = bool(expect and wda_find(p, sid, expect)) or eid not in wda_find(p, sid, pred)
+            if not moved:
                 continue
-            for cand in (e["text"], e["desc"]):
-                if cand and cand.lower().replace("\u2019", "'") in want:
-                    ios_tap(p, e["x"], e["y"])
-                    time.sleep(1.5)
-                    return cand
-        if attempt < swipes:
-            r = wda_http(p, "GET", f"/session/{sid}/window/size") or {}
-            w, h = int(r.get("width", 375)), int(r.get("height", 667))
-            wda_http(p, "POST", f"/session/{sid}/wda/dragfromtoforduration",
-                     {"fromX": w // 2, "fromY": int(h * 0.75), "toX": w // 2, "toY": int(h * 0.3), "duration": 0.3})
-            time.sleep(1)
+        return str(label or labels[0])
     return None
+
+
+# reset_safari works in stages and remembers where it got to, so a call that runs out of
+# time can be continued by calling it again.
+_CELLISH = "'XCUIElementTypeCell', 'XCUIElementTypeButton', 'XCUIElementTypeStaticText'"
+_CONFIRM_PRED = label_pred(["Clear History", "Clear History and Data"], "'XCUIElementTypeButton'")
+_SAFARI_STAGES = [  # (name, labels, types, what the next screen shows)
+    ("Apps", ["Apps"], _CELLISH, label_pred(["Safari"], "'XCUIElementTypeCell', 'XCUIElementTypeButton'")),
+    ("Safari", ["Safari"], "'XCUIElementTypeCell', 'XCUIElementTypeButton'",
+     label_pred(["Clear History and Website Data"], _CELLISH)),
+    ("Clear History and Website Data", ["Clear History and Website Data"], _CELLISH, _CONFIRM_PRED),
+]
+
+
+def safari_confirm(p: dict[str, Any], sid: str) -> str:
+    """The final page: choose All History, make sure Close All Tabs is on, press Clear History.
+    (Before iOS 17 this is a simple alert with a "Clear History and Data" button.)"""
+    picked = []
+    if wda_tap_label(p, sid, ["All History", "All history"], _CELLISH + ", 'XCUIElementTypeOther'", verify=False):
+        picked.append("All History")
+    for sw in wda_find(p, sid, "label == 'Close All Tabs' AND type == 'XCUIElementTypeSwitch'")[:1]:
+        try:
+            val = str(wda_http(p, "GET", f"/session/{sid}/element/{sw}/attribute/value", timeout=10))
+            if val in ("0", "false", "False"):
+                wda_http(p, "POST", f"/session/{sid}/element/{sw}/click", timeout=15)
+                time.sleep(0.8)
+            picked.append("Close All Tabs on")
+        except LabError:
+            pass
+    hit = wda_tap_label(p, sid, ["Clear History", "Clear History and Data"], "'XCUIElementTypeButton'", verify=False)
+    if not hit:
+        raise LabError("found the Clear History page but not its Clear History button - check a screenshot")
+    picked.append(hit)
+    return " > ".join(picked)
+
+
+_reset_progress: dict[str, dict[str, Any]] = {}
+
+
+def _reset_safari_fully(phone_name: str) -> str:
+    for _ in range(5):
+        r = reset_safari(phone_name)
+        if not r.startswith("Not finished"):
+            return r
+    raise LabError("Safari reset didn't finish")
 
 
 @mcp.tool()
 def reset_safari(phone_name: str) -> str:
     """iPhone: clear Safari's history, website data and open tabs (Settings > Apps > Safari >
-    Clear History and Website Data), so a test starts from a clean browser."""
+    Clear History and Website Data), so a test starts from a clean browser. Each call works for
+    up to about 40 seconds; if it says it isn't finished, call it again and it continues."""
     p = phone(phone_name, "ios")
     sid = wda_session(p)
-    done: list[str] = []
-    for bundle in ("com.apple.mobilesafari", "com.apple.Preferences"):
-        try:
-            wda_http(p, "POST", f"/session/{sid}/wda/apps/terminate", {"bundleId": bundle})
-        except LabError:
-            pass
-    wda_http(p, "POST", f"/session/{sid}/wda/apps/launch", {"bundleId": "com.apple.Preferences"})
-    time.sleep(2)
-    # iOS 18+: Settings > Apps > Safari. Earlier: Settings > Safari.
-    if ios_find_tap(p, ["Apps"], swipes=6, buttons_only=True):
-        done.append("Apps")
-    if not ios_find_tap(p, ["Safari"], swipes=10, buttons_only=True):
-        raise LabError(f"couldn't find Safari in Settings (got as far as: {' > '.join(done) or 'Settings'})")
-    done.append("Safari")
-    if not ios_find_tap(p, ["Clear History and Website Data"], swipes=8, buttons_only=True):
-        raise LabError("couldn't find 'Clear History and Website Data' in Safari settings")
-    done.append("Clear History and Website Data")
-    time.sleep(1)
-    # Confirmation: iOS 17+ shows a sheet with a "Clear History" button (closing tabs is on
-    # by default); older versions ask "Clear History and Data".
-    confirm = ios_find_tap(p, ["Clear History", "Clear History and Data", "Clear"], buttons_only=True)
-    if not confirm:
-        raise LabError("the confirmation button didn't appear - check a screenshot")
-    done.append(confirm)
-    time.sleep(2)
+    t0 = time.time()
+    budget = float(os.environ.get("LAB_RESET_BUDGET", "40"))
+    prog = _reset_progress.get(phone_name)
+    if not prog or time.time() - prog["updated"] > 300:
+        for bundle in ("com.apple.mobilesafari", "com.apple.Preferences"):
+            try:
+                wda_http(p, "POST", f"/session/{sid}/wda/apps/terminate", {"bundleId": bundle}, timeout=15)
+            except LabError:
+                pass
+        wda_http(p, "POST", f"/session/{sid}/wda/apps/launch", {"bundleId": "com.apple.Preferences"}, timeout=30)
+        time.sleep(2.5)
+        prog = {"stage": 0, "done": [], "swipes": 0, "updated": time.time()}
+        _reset_progress[phone_name] = prog
+
+    while prog["stage"] < len(_SAFARI_STAGES):
+        name, labels, types, expect = _SAFARI_STAGES[prog["stage"]]
+        if prog["stage"] < 2 and wda_find(p, sid, _CONFIRM_PRED + " AND visible == 1"):
+            prog["stage"] = len(_SAFARI_STAGES)  # already on the final page
+            break
+        hit = wda_tap_label(p, sid, labels, types, expect=expect)
+        if hit:
+            prog["done"].append(hit)
+            prog["stage"] += 1
+            prog["swipes"] = 0
+            prog["updated"] = time.time()
+            continue
+        if prog["stage"] == 0 and prog["swipes"] >= 3:
+            # Before iOS 18 there's no Apps entry: Safari is on the main Settings list.
+            prog["stage"], prog["swipes"] = 1, 0
+            wda_http(p, "POST", f"/session/{sid}/wda/apps/launch", {"bundleId": "com.apple.Preferences"}, timeout=30)
+            time.sleep(1.5)
+            continue
+        if prog["swipes"] >= 15:
+            _reset_progress.pop(phone_name, None)
+            seen = [e["text"] for e in ios_elements(p)][:25]
+            raise LabError(f"couldn't find '{name}' (got as far as: {' > '.join(prog['done']) or 'Settings'}). "
+                           f"On screen: {seen}")
+        if time.time() - t0 > budget:
+            prog["updated"] = time.time()
+            return (f"Not finished yet - got as far as: {' > '.join(prog['done']) or 'Settings'}, now looking "
+                    f"for '{name}'. Call reset_safari again to continue.")
+        wda_swipe_up(p, sid)
+        prog["swipes"] += 1
+        prog["updated"] = time.time()
+
+    prog["done"].append(safari_confirm(p, sid))
+    _reset_progress.pop(phone_name, None)
+    time.sleep(1.5)
     wda_http(p, "POST", "/wda/homescreen")
-    return "Safari reset: " + " > ".join(done)
+    return f"Safari reset ({time.time() - t0:.0f}s for this call): " + " > ".join(prog["done"])
 
 
 _last_elements: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -1061,7 +1163,7 @@ def run_traffic_test(
                     first_run("before capture")
         elif reset_app_first and app_id == "com.apple.mobilesafari" and not capture_first_run:
             log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
-                        "action": "reset Safari (before capture)", "result": reset_safari(phone_name)})
+                        "action": "reset Safari (before capture)", "result": _reset_safari_fully(phone_name)})
             reset_app_first = False  # done; don't repeat inside the capture
         start_capture(phone_name, label, app_id)
         started_capture = True
@@ -1072,7 +1174,7 @@ def run_traffic_test(
         elif p["type"] == "ios" and reset_app_first:
             if app_id == "com.apple.mobilesafari":
                 log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
-                            "action": "reset Safari (recorded)", "result": reset_safari(phone_name)})
+                            "action": "reset Safari (recorded)", "result": _reset_safari_fully(phone_name)})
             else:
                 log.append({"step": "setup", "action": "reset app",
                             "result": "skipped: iOS can't clear an app's data without reinstalling it"})
