@@ -1,0 +1,145 @@
+# Mobile test lab
+
+This box drives physical phones for mobile app testing: it powers them on and
+off, runs apps, instruments them, and records their network traffic. You run
+as the lab user, without sudo. If a task needs something installed or a
+system setting changed, say exactly what to run and stop; the owner does it.
+
+## Lab tools (preferred)
+
+Use the `lab` MCP tools instead of raw commands wherever one exists. They
+enforce the lab's safety rules and always clean up.
+
+- Start with `list_phones` to see the phones, their state and power control.
+- For a standard test, call `run_traffic_test` (it starts the phone and the
+  capture, runs the steps, and always stops both), then `analyse_run`, then
+  `write_summary`.
+- With `reset_app_first`, the app is cleared and its first-run screens are
+  tapped through. By default this happens inside the capture
+  (`capture_first_run`), so traffic sent before consent is recorded; pass
+  `capture_first_run: false` for a clean baseline.
+- For exploring: `start_phone`, `start_capture`, then `launch_app`,
+  `open_url`, `ui_tree`, `tap_text`, `tap`, `type_text`, `swipe`,
+  `press_key`, `dismiss_dialogs`, `screenshot`, and finally `stop_capture`
+  and `stop_phone`. Always stop both.
+- Drop to adb, pymobiledevice3, frida or tshark only for what the tools
+  don't cover (see below).
+
+## Standard test run (manual)
+
+When you can't use `run_traffic_test`, always in this order, and always
+finish steps 6 and 7, even if the test fails or you are interrupted:
+
+1. `capturectl status`: make sure nothing is already capturing on that phone.
+2. `phonectl start <phone>` (Android). For an iPhone, ask the owner to unlock
+   it if a step needs the screen.
+3. Rooted phone with instrumentation: `phonectl frida <phone>`.
+4. `capturectl start <phone> <label> --app <package-or-bundle-id>`
+   - **iPhone:** its WireGuard tunnel can't be switched remotely. Before
+     starting, ask the owner to switch the tunnel ON; after stopping, ask them
+     to switch it OFF (it has no internet otherwise).
+   - Use a short label without spaces, e.g. `chrome-baseline`.
+5. Run the test. Keep a short log of what you did and when.
+6. `capturectl stop <phone>`: prints the run folder and its files.
+7. `phonectl stop <phone>` (Android).
+8. Write `summary.md` in the run folder (format below) and reply with its
+   key findings.
+
+## Clean state and noise
+
+- Before a baseline run, reset the app under test (`reset_app` or
+  `adb shell pm clear <package>`), then go through its first-run screens.
+  For non-baseline runs, ask first if the app has data worth keeping.
+- Captures are device-wide (the WireGuard tunnel carries every app).
+  `--app` is only recorded in meta.json. Expect background traffic from the
+  OS vendor's services and the WireGuard app; list it separately under
+  "Background traffic" rather than attributing it to the app.
+
+## Driving the phones directly
+
+Android (`adb -s <serial> ...`; serial from `phonectl serial <phone>`):
+- Install: `adb install -r app.apk` (the owner supplies APKs)
+- Launch: `adb shell monkey -p <package> -c android.intent.category.LAUNCHER 1`
+- Stop / clear: `adb shell am force-stop <package>`, `adb shell pm clear <package>`
+  (only for the app under test)
+- UI tree: `adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml`
+- Interact: `adb shell input tap X Y`, `input swipe X1 Y1 X2 Y2 300`,
+  `input text 'hello'`, `input keyevent KEYCODE_BACK`
+- Logs: `adb logcat -d` (filter with `--pid=$(adb shell pidof <package>)`)
+- Frida (rooted only): `frida -D <serial> -f <package> -l script.js`;
+  `frida-ps -D <serial> -ai` lists installed apps. For objection, check
+  `objection --help` for the current device and attach flags.
+
+iPhone (`pymobiledevice3 ... --udid <UDID>` for lockdown services,
+`--tunnel <UDID>` for developer services, iOS 17+):
+- Apps: `pymobiledevice3 apps list --udid <UDID>`
+- Launch: `pymobiledevice3 developer dvt launch <bundle-id> --tunnel <UDID>`
+- Processes: `pymobiledevice3 developer dvt proclist --tunnel <UDID>`
+- Screenshot: `pymobiledevice3 developer dvt screenshot <out.png> --tunnel <UDID>`
+- Logs: `pymobiledevice3 syslog live --udid <UDID>` (use `timeout`)
+- No taps or typing: UI automation isn't set up. When a test needs the UI,
+  tell the owner exactly what to tap and wait.
+- If developer commands fail, mount the developer disk image:
+  `pymobiledevice3 mounter auto-mount --udid <UDID>`
+
+## Analysing a run
+
+`analyse_run` covers the basics. Everything is in the run folder under
+`~/lab/captures/`:
+- `traffic.har`: decrypted HTTP(S). Hosts contacted:
+  `jq -r '.log.entries[].request.url' traffic.har | awk -F/ '{print $3}' | sort | uniq -c | sort -rn`
+- `flows.mitm`: same traffic, full fidelity (`mitmdump -nr flows.mitm`)
+- `device.pcap`: packets captured on the phone, when available. DNS lookups:
+  `tshark -r device.pcap -Y 'dns.flags.response==0' -T fields -e dns.qry.name | sort | uniq -c | sort -rn`.
+  Decrypt TLS with `-o tls.keylog_file:sslkeys.log`.
+- `mitmdump.log`: TLS handshake failures for a host usually mean the app pins
+  certificates (or doesn't trust the CA on a stock phone). QUIC/HTTP3
+  connections the proxy can't read also show up here; don't call those pinning.
+- `steps.json`: what `run_traffic_test` did and when.
+
+## summary.md format
+
+```
+# <app> on <phone> - <label>
+Date, duration, app version (if known), what was done (short timeline)
+
+## Hosts contacted
+Table: host, requests, owner/purpose if obvious, first-party or third-party
+
+## Background traffic
+OS and lab-tooling traffic, kept apart from the app's
+
+## Findings
+Plain-text (non-TLS) traffic, credentials or tokens in URLs, personal data
+sent (say what kind, never paste the values), third-party SDK and analytics
+endpoints, hosts that failed TLS (possible pinning), anything unexpected
+
+## Files
+List of the run's files
+```
+
+## How to run commands
+
+- One simple command per call where you can. Avoid `cd ... &&` chains: use
+  full paths instead.
+- Read files with the Read tool, not `cat`. Write `summary.md` and other
+  files with the Write tool (or `write_summary`), not shell heredocs.
+- For analysis longer than a short `jq`/`tshark` line, write a Python script
+  into the run folder and run it with `python3 <path>`, so it's saved with
+  the run.
+
+## Rules
+
+- Never run `fastboot`, flash, unlock, wipe or factory-reset anything, and
+  never run `phonectl setup-autoboot`. Never reboot into the bootloader or
+  recovery.
+- Never uninstall or change Magisk, WireGuard, the mitmproxy CA, Magisk
+  modules, frida-server, screen-lock settings or accounts on the phones.
+- Only clear data or uninstall the app under test.
+- Captures can hold credentials and personal data. Keep them on this box. In
+  replies and summaries, describe sensitive values ("an auth token in a query
+  string") instead of copying them.
+- Never leave a capture running or a phone powered on after a run.
+- `mitmweb` must not be running during captures (port conflict). If a
+  capture says a port is busy, tell the owner.
+- Don't commit anything under `captures/`.

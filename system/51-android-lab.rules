@@ -1,0 +1,14 @@
+# Let the lab user (via the plugdev group) use Android phones over USB.
+# Ubuntu's default rules only grant access to the person at the keyboard,
+# which leaves out background services like the lab's agents.
+# Google (Pixel)
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0660", GROUP="plugdev"
+# Motorola
+SUBSYSTEM=="usb", ATTR{idVendor}=="22b8", MODE="0660", GROUP="plugdev"
+# Samsung
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0660", GROUP="plugdev"
+# OnePlus
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a70", MODE="0660", GROUP="plugdev"
+# Xiaomi
+SUBSYSTEM=="usb", ATTR{idVendor}=="2717", MODE="0660", GROUP="plugdev"
+# Add other vendors here (`lsusb` shows the ID before the colon).

@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# bootstrap.sh - turn a clean Ubuntu Server install into an AI-driven mobile
+# test lab. Safe to run again: each step checks what's already there.
+#
+#   git clone https://github.com/cgogoel/ai-native-mobile-test-lab.git
+#   cd ai-native-mobile-test-lab && bash bootstrap.sh
+#
+# Run as your normal admin user (it uses sudo). Options:
+#   --lab-user NAME   user the agents run as (default: claude)
+#   --tailscale       install Tailscale and bring it up (prints a login link)
+#   --http            also serve the lab MCP server over HTTP on the Tailscale IP
+#   --resize-disk     grow the root LVM volume to use the whole disk
+#                     (Ubuntu's installer often leaves most of it unused)
+#
+# Some steps can't be automated: signing in to Claude, approving Remote
+# Control, phone setup (USB debugging, root, trust prompts, CA install).
+# The script ends with a checklist for those.
+
+set -euo pipefail
+
+REPO_URL="https://github.com/cgogoel/ai-native-mobile-test-lab.git"
+LAB_USER=claude
+WANT_TAILSCALE=0
+WANT_HTTP=0
+WANT_RESIZE=0
+MCP_PORT=8765
+
+while (($#)); do
+  case $1 in
+    --lab-user) LAB_USER=${2:?}; shift ;;
+    --tailscale) WANT_TAILSCALE=1 ;;
+    --http) WANT_HTTP=1 ;;
+    --resize-disk) WANT_RESIZE=1 ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+# Piped from curl? Clone the repo and run the real copy.
+SELF="${BASH_SOURCE[0]:-}"
+REPO="$(cd "$(dirname "${SELF:-.}")" 2>/dev/null && pwd)" || REPO=$PWD
+if [[ ! -f $REPO/mcp/server.py ]]; then
+  command -v git >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq git; }
+  CLONE="$HOME/ai-native-mobile-test-lab"
+  [[ -d $CLONE/.git ]] || git clone "$REPO_URL" "$CLONE"
+  exec bash "$CLONE/bootstrap.sh" "$@"
+fi
+
+ADMIN=$(id -un)
+LAB_HOME="/home/$LAB_USER"
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+as_lab() { sudo -u "$LAB_USER" -H bash -lc "$1"; }
+
+[[ $ADMIN != root ]] || { echo "Run as your admin user, not root (it uses sudo)." >&2; exit 1; }
+[[ $ADMIN != "$LAB_USER" ]] || { echo "Run as your admin user, not the lab user." >&2; exit 1; }
+sudo -v
+
+# ------------------------------------------------------------------ checks
+step "Checking the system"
+# shellcheck disable=SC1091
+. /etc/os-release
+if [[ ${ID:-} != ubuntu ]]; then
+  echo "This script targets Ubuntu Server (found ${PRETTY_NAME:-unknown})." >&2; exit 1
+fi
+note "$PRETTY_NAME, $(uname -m)"
+[[ $(uname -m) == x86_64 || $(uname -m) == aarch64 ]] || { echo "Unsupported CPU" >&2; exit 1; }
+
+if ((WANT_RESIZE)); then
+  step "Growing the root volume"
+  ROOT_DEV=$(findmnt -no SOURCE /)
+  if sudo lvs "$ROOT_DEV" >/dev/null 2>&1; then
+    VG=$(sudo lvs --noheadings -o vg_name "$ROOT_DEV" | tr -d ' ')
+    FREE=$(sudo vgs --noheadings --units g -o vg_free "$VG" | tr -d ' g')
+    if awk "BEGIN{exit !($FREE > 1)}"; then
+      sudo lvextend -r -l +100%FREE "$ROOT_DEV"
+    else
+      note "nothing to grow"
+    fi
+  else
+    note "root isn't on LVM; skipping"
+  fi
+  df -h / | tail -1 | awk '{print "   root: " $2 " total, " $4 " free"}'
+fi
+
+# ------------------------------------------------------------------ packages
+step "Installing packages"
+echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  git curl wget unzip jq tmux htop build-essential usbutils net-tools ufw \
+  python3-venv python3-pip pipx \
+  usbmuxd libimobiledevice-utils ideviceinstaller \
+  tshark uhubctl >/dev/null
+note "done"
+
+step "Keeping the box awake"
+sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1
+note "sleep and suspend disabled"
+
+# ------------------------------------------------------------------ lab user
+step "Lab user: $LAB_USER"
+if ! id "$LAB_USER" >/dev/null 2>&1; then
+  sudo adduser --disabled-password --gecos "" "$LAB_USER" >/dev/null
+  note "created"
+else
+  note "exists"
+fi
+sudo usermod -aG plugdev "$LAB_USER"
+sudo loginctl enable-linger "$LAB_USER"
+# pymobiledevice3 writes into the sudo caller's home when SUDO_USER is set.
+if ! sudo grep -q 'unset SUDO_USER' "$LAB_HOME/.profile" 2>/dev/null; then
+  echo 'unset SUDO_USER SUDO_UID SUDO_GID SUDO_COMMAND' | sudo -u "$LAB_USER" tee -a "$LAB_HOME/.profile" >/dev/null
+fi
+sudo -u "$LAB_USER" mkdir -p "$LAB_HOME/.local/bin"
+
+# SSH access for the lab user (phone-screen, LM Studio and other clients on your Mac).
+if [[ -f $HOME/.ssh/authorized_keys ]] && ! sudo test -f "$LAB_HOME/.ssh/authorized_keys"; then
+  sudo install -d -m 700 -o "$LAB_USER" -g "$LAB_USER" "$LAB_HOME/.ssh"
+  sudo install -m 600 -o "$LAB_USER" -g "$LAB_USER" "$HOME/.ssh/authorized_keys" "$LAB_HOME/.ssh/authorized_keys"
+  note "copied your SSH keys so your Mac can log in as $LAB_USER"
+fi
+
+# ------------------------------------------------------------------ Android
+step "Android tools"
+TMP=$(mktemp -d)
+wget -q -O "$TMP/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
+sudo rm -rf /opt/platform-tools
+sudo unzip -q -o "$TMP/pt.zip" -d /opt
+sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb
+sudo ln -sf /opt/platform-tools/fastboot /usr/local/bin/fastboot
+rm -rf "$TMP"
+sudo install -m 644 "$REPO/system/51-android-lab.rules" /etc/udev/rules.d/51-android-lab.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+note "$(adb version | head -1)"
+
+# ------------------------------------------------------------------ Python tools
+step "Frida, objection, mitmproxy, pymobiledevice3 (for $LAB_USER)"
+as_lab 'command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null'
+for t in frida-tools objection mitmproxy pymobiledevice3; do
+  as_lab "uv tool install -q --upgrade $t"
+done
+note "frida $(as_lab 'frida --version')"
+
+step "iOS developer tunnel (root service)"
+# A separate root-owned copy, so root never runs code the lab user can modify.
+[[ -x /opt/pymobiledevice3/bin/python ]] || sudo python3 -m venv /opt/pymobiledevice3
+sudo /opt/pymobiledevice3/bin/pip install -q --upgrade pip pymobiledevice3
+sudo ln -sf /opt/pymobiledevice3/bin/pymobiledevice3 /usr/local/sbin/pymobiledevice3
+sudo install -m 644 "$REPO/system/ios-tunneld.service" /etc/systemd/system/ios-tunneld.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ios-tunneld >/dev/null 2>&1
+note "ios-tunneld: $(systemctl is-active ios-tunneld)"
+
+# ------------------------------------------------------------------ lab scripts
+step "Lab scripts"
+sudo install -m 755 "$REPO/scripts/phonectl" /usr/local/bin/phonectl
+sudo install -m 755 "$REPO/scripts/capturectl" /usr/local/bin/capturectl
+sudo install -m 755 "$REPO/scripts/build-android-tcpdump.sh" /usr/local/bin/build-android-tcpdump
+echo "$LAB_USER ALL=(root) NOPASSWD: /usr/sbin/uhubctl" | sudo tee /etc/sudoers.d/lab-uhubctl >/dev/null
+sudo chmod 440 /etc/sudoers.d/lab-uhubctl
+sudo visudo -cf /etc/sudoers.d/lab-uhubctl >/dev/null
+if [[ -f /etc/apparmor.d/tshark ]]; then
+  sudo install -m 644 "$REPO/system/apparmor-tshark.local" /etc/apparmor.d/local/tshark
+  sudo apparmor_parser -r /etc/apparmor.d/tshark
+  note "tshark AppArmor exception for ~/lab"
+fi
+note "phonectl, capturectl, build-android-tcpdump"
+
+step "Lab MCP server"
+sudo install -d -m 755 /opt/lab-mcp
+sudo install -m 644 "$REPO/mcp/server.py" /opt/lab-mcp/server.py
+[[ -x /opt/lab-mcp/venv/bin/python ]] || sudo python3 -m venv /opt/lab-mcp/venv
+sudo /opt/lab-mcp/venv/bin/pip install -q --upgrade pip
+sudo /opt/lab-mcp/venv/bin/pip install -q -r "$REPO/mcp/requirements.txt"
+printf '#!/bin/sh\nexec /opt/lab-mcp/venv/bin/python /opt/lab-mcp/server.py "$@"\n' | sudo tee /usr/local/bin/lab-mcp >/dev/null
+sudo chmod 755 /usr/local/bin/lab-mcp
+sudo -u "$LAB_USER" -H /usr/local/bin/lab-mcp --help >/dev/null
+note "lab-mcp installed (root-owned, so agents can't edit its rules)"
+
+# ------------------------------------------------------------------ lab folder
+step "Lab folder: $LAB_HOME/lab"
+L="$LAB_HOME/lab"
+sudo -u "$LAB_USER" mkdir -p "$L/captures" "$L/.claude"
+copy_if_missing() {  # src dest
+  if ! sudo test -e "$2"; then
+    sudo install -m 644 -o "$LAB_USER" -g "$LAB_USER" "$1" "$2"
+    note "added $(basename "$2")"
+  fi
+}
+copy_if_missing "$REPO/lab/CLAUDE.md" "$L/CLAUDE.md"
+copy_if_missing "$REPO/lab/.claude/settings.json" "$L/.claude/settings.json"
+copy_if_missing "$REPO/lab/.mcp.json" "$L/.mcp.json"
+copy_if_missing "$REPO/lab/gitignore" "$L/.gitignore"
+copy_if_missing "$REPO/lab/devices.conf.example" "$L/devices.conf"
+copy_if_missing "$REPO/lab/capture.conf.example" "$L/capture.conf"
+as_lab "git config --global user.name >/dev/null || git config --global user.name 'lab-agent'"
+as_lab "git config --global user.email >/dev/null || git config --global user.email 'lab-agent@localhost'"
+as_lab "cd ~/lab && { [ -d .git ] || git init -q; } && git add CLAUDE.md .claude/settings.json .mcp.json .gitignore && { git diff --cached --quiet || git commit -qm 'Lab setup'; }"
+note "committed (sessions each get their own copy of the committed lab)"
+
+# ------------------------------------------------------------------ Claude Code
+step "Claude Code (for $LAB_USER)"
+if ! sudo test -x "$LAB_HOME/.local/bin/claude"; then
+  as_lab 'curl -fsSL https://claude.ai/install.sh | bash' >/dev/null
+fi
+note "$(as_lab 'claude --version' 2>/dev/null || echo 'installed')"
+sed "s/@LAB_USER@/$LAB_USER/g" "$REPO/system/claude-rc.service" | sudo tee /etc/systemd/system/claude-rc.service >/dev/null
+sudo systemctl daemon-reload
+note "claude-rc.service installed (enabled after you sign in - see checklist)"
+
+# ------------------------------------------------------------------ network
+if ((WANT_TAILSCALE)); then
+  step "Tailscale"
+  command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sh
+  if ! tailscale status >/dev/null 2>&1; then
+    sudo tailscale up
+  fi
+  note "$(tailscale ip -4 | head -1)"
+fi
+
+step "Firewall"
+sudo ufw allow OpenSSH >/dev/null
+LAN=$(ip -o -f inet route show scope link | awk '$3 !~ /^(tailscale|docker|br-|veth|lo)/ {print $1; exit}')
+if [[ -n $LAN ]]; then
+  sudo ufw allow from "$LAN" to any port 51820:51829 proto udp >/dev/null
+  note "WireGuard capture ports 51820-51829/udp open to $LAN"
+fi
+if ip link show tailscale0 >/dev/null 2>&1; then
+  sudo ufw allow in on tailscale0 >/dev/null
+  note "all traffic allowed from your tailnet"
+fi
+sudo ufw --force enable >/dev/null
+note "ufw enabled"
+
+if ((WANT_HTTP)); then
+  step "Lab MCP over HTTP"
+  TS_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+  if [[ -z $TS_IP ]]; then
+    note "no Tailscale IP - rerun with --tailscale; skipping"
+  else
+    sudo -u "$LAB_USER" -H /usr/local/bin/lab-mcp --new-token >/dev/null
+    sed -e "s/@LAB_USER@/$LAB_USER/g" -e "s/@HOST@/$TS_IP/g" -e "s/@PORT@/$MCP_PORT/g" \
+      "$REPO/system/lab-mcp-http.service" | sudo tee /etc/systemd/system/lab-mcp-http.service >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now lab-mcp-http >/dev/null 2>&1
+    note "http://$TS_IP:$MCP_PORT/mcp  (token: sudo -u $LAB_USER cat $LAB_HOME/.config/lab-mcp/token)"
+  fi
+fi
+
+# ------------------------------------------------------------------ checklist
+RC_ENABLED=$(systemctl is-enabled claude-rc 2>/dev/null || true)
+cat <<EOF
+
+$(printf '\033[1m')Done. Remaining steps (by hand):$(printf '\033[0m')
+
+1. Sign in to Claude Code and approve Remote Control (one time):
+     sudo -iu $LAB_USER
+     cd ~/lab && claude            # /login, trust the folder, then /exit
+     claude remote-control         # answer y, choose worktree mode, Ctrl+C
+     exit
+$( [[ $RC_ENABLED == enabled ]] && echo "   (claude-rc is already enabled)" || echo "     sudo systemctl enable --now claude-rc" )
+
+2. Phones: see docs/phone-setup.md
+   - Android: USB debugging, then 'sudo -iu $LAB_USER adb devices' and approve
+   - iPhone: 'sudo -iu $LAB_USER idevicepair pair', Developer Mode,
+     then 'sudo -iu $LAB_USER pymobiledevice3 mounter auto-mount'
+   - Fill in ~/lab/devices.conf and ~/lab/capture.conf (as $LAB_USER)
+   - WireGuard + mitmproxy CA on each phone (docs/phone-setup.md)
+
+3. Your Mac: see docs/mac-setup.md (SSH config, phone-screen, LM Studio)
+
+EOF

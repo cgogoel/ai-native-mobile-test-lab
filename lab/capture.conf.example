@@ -1,0 +1,12 @@
+# Phones for capturectl. bootstrap.sh copies this to ~/lab/capture.conf.
+# Columns: name  type  serial-or-udid  wireguard-port  android-tunnel-name
+#   type:                android or ios
+#   serial-or-udid:      `adb devices` serial, or the iPhone UDID (`idevice_id -l`)
+#   wireguard-port:      the port of this phone's tunnel; its keys are in
+#                        ~/.mitmproxy/wg-<name>.conf (created on first use)
+#   android-tunnel-name: the tunnel's name in the phone's WireGuard app, so
+#                        capturectl can switch it on and off; - for none/iOS
+# Use the same names as in devices.conf.
+
+pixel    android  REPLACE_WITH_ANDROID_SERIAL  51820  REPLACE_WITH_TUNNEL_NAME
+iphone   ios      REPLACE_WITH_IPHONE_UDID     51822  -

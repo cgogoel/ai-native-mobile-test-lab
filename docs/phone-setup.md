@@ -1,0 +1,114 @@
+# Phone setup
+
+Run these on the box. "As the lab user" means in a shell opened with
+`sudo -iu claude` (or your `--lab-user`). Open that shell first and paste
+commands into it: `sudo -iu claude <command>` mangles empty arguments and
+multi-line commands.
+
+## Android (all phones)
+
+1. Settings → About phone → tap **Build number** 7 times.
+2. Developer options: turn on **USB debugging** and **Stay awake**.
+3. Set the screen lock to **None** or **Swipe** (a PIN blocks automation after a reboot).
+4. Turn on a battery charge limit if the phone has one (phones live on the charger).
+5. Plug it in and, as the lab user, run `adb devices`. Tick **Always allow from
+   this computer** on the phone. Run it again: it should say `device`.
+   - Missing phone? `adb kill-server; adb devices`. Still missing: try another
+     cable (many only charge) and a rear USB port.
+6. Add it to `~/lab/devices.conf` and `~/lab/capture.conf` with the same name.
+7. Check: `phonectl status`, `phonectl stop <name>`, `phonectl start <name>`.
+
+## Rooting a Pixel (optional, recommended for one phone)
+
+Root lets apps' HTTPS be decrypted system-wide and runs Frida as a server.
+**Unlocking the bootloader erases the phone.** Verizon Pixels can't be unlocked.
+
+As the lab user:
+
+1. Developer options → **OEM unlocking** on. Note the exact **Build number**
+   (Settings → About phone).
+2. Download the matching factory image from
+   https://developers.google.com/android/images and extract `boot.img`
+   (Pixel 6 and later: `init_boot.img`):
+   ```bash
+   mkdir -p ~/lab/root/<phone> && cd ~/lab/root/<phone>
+   wget '<factory image URL>' && unzip <codename>-*.zip
+   unzip <codename>-*/image-<codename>-*.zip boot.img
+   ```
+3. Unlock: `adb -s <serial> reboot bootloader`, `fastboot flashing unlock`,
+   confirm on the phone. Set it up again (steps 1-5 above).
+4. Install Magisk (https://github.com/topjohnwu/Magisk/releases):
+   `adb install magisk.apk`, `adb push boot.img /sdcard/Download/`, then in
+   Magisk: Install → Select and Patch a File.
+5. Flash: `adb pull /sdcard/Download/ .`, `adb reboot bootloader`,
+   `fastboot flash boot magisk_patched-*.img`, `fastboot reboot`.
+   (A `fetch:super ... FAILED` line from fastboot on older Pixels is harmless.)
+6. `adb shell su -c id` and tap Grant → `uid=0(root)`. If it says
+   "Permission denied", open Magisk → Superuser and allow **Shell**.
+
+### Frida server
+
+```bash
+V=$(frida --version)
+wget https://github.com/frida/frida/releases/download/$V/frida-server-$V-android-arm64.xz
+unxz frida-server-$V-android-arm64.xz
+adb -s <serial> push frida-server-$V-android-arm64 /data/local/tmp/frida-server
+adb -s <serial> shell su -c 'chmod 755 /data/local/tmp/frida-server'
+phonectl frida <name>
+```
+Push a matching server again whenever `frida-tools` is upgraded.
+
+### tcpdump (on-phone PCAP for rooted Android)
+
+As your admin user: `build-android-tcpdump <serial>`. It builds a static
+arm64 tcpdump from tcpdump.org and pushes it to `/data/local/tmp/tcpdump`.
+
+## iPhone
+
+1. Plug it in, unlock it. As the lab user: `idevicepair pair`, tap **Trust**,
+   enter the passcode.
+2. `pymobiledevice3 amfi reveal-developer-mode`, then on the phone:
+   Settings → Privacy & Security → **Developer Mode** on, restart, confirm.
+3. `pymobiledevice3 mounter auto-mount --udid <UDID>`
+4. Check: `pymobiledevice3 developer dvt proclist --tunnel <UDID> | head`
+   (the root `ios-tunneld` service provides the tunnel on iOS 17+).
+5. Add it to `~/lab/capture.conf` (type `ios`).
+
+UI automation (taps) on iOS needs WebDriverAgent built and signed in Xcode;
+it isn't part of this setup. On a stock iPhone, apps that pin certificates
+stay encrypted.
+
+## Traffic capture: WireGuard + mitmproxy
+
+Each phone gets its own WireGuard tunnel to the box (one port each,
+51820-51829). First run, as the lab user, with one `--mode` per phone:
+
+```bash
+mitmweb --web-host 127.0.0.1 --web-port 8081 \
+  --mode wireguard:$HOME/.mitmproxy/wg-pixel.conf@51820 \
+  --mode wireguard:$HOME/.mitmproxy/wg-iphone.conf@51822
+```
+
+Copy the `http://127.0.0.1:8081/?token=...` URL it prints. On your Mac:
+`ssh -N -L 8081:localhost:8081 <lab-user>@<box>`, open the URL, Capture tab:
+
+1. Install the WireGuard app on each phone and scan that phone's QR code.
+   (A Pixel without a Google account: install the APK from
+   https://download.wireguard.com/android-client/ with `adb install`.)
+2. With the tunnel on, open **http://mitm.it** on the phone and install the CA:
+   - **iPhone:** install the profile (Settings → General → VPN & Device
+     Management), then Settings → General → About → Certificate Trust
+     Settings → enable full trust for mitmproxy.
+   - **Rooted Android:** install as a CA certificate (Settings → Security →
+     Encryption & credentials), then install the
+     [AlwaysTrustUserCerts](https://github.com/NVISOsecurity/AlwaysTrustUserCerts)
+     Magisk module and reboot, so apps trust it too.
+   - **Stock Android:** install as a CA certificate. Only Chrome and apps that
+     opt in will trust it.
+3. Android: in the WireGuard app, Settings → **Allow remote control apps**,
+   and put the tunnel's name in `capture.conf` so capturectl can switch it.
+4. Stop mitmweb (Ctrl+C) before using capturectl: they use the same ports.
+
+Test: `capturectl start <name> test`, browse a little, `capturectl stop <name>`.
+Turn the iPhone's tunnel off afterwards; it has no internet while the tunnel
+is on and no capture is running.

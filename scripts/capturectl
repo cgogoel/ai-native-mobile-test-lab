@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# capturectl - record one phone's traffic for a test run.
+#
+# Install:  sudo install -m 755 capturectl /usr/local/bin/capturectl
+# Config:   ~/lab/capture.conf (of the user that runs it, normally "claude")
+#
+# Each run gets its own folder, ~/lab/captures/<YYYYmmdd-HHMMSS>-<phone>-<label>/:
+#   flows.mitm      every decrypted flow (open with mitmweb/mitmproxy -r)
+#   traffic.har     the same traffic as HAR, written when the run stops
+#   sslkeys.log     TLS keys between phone and mitmproxy (load in Wireshark
+#                   to decrypt device.pcap)
+#   device.pcap     packets captured on the phone itself:
+#                     iOS     - pymobiledevice3 pcap (no jailbreak needed)
+#                     Android - tcpdump over adb (rooted phone with
+#                               /data/local/tmp/tcpdump), otherwise skipped
+#   mitmdump.log, pcap.log, meta.json
+#
+# Usage:
+#   capturectl start <phone> [label] [--app <package-or-bundle-id>]
+#   capturectl stop  <phone|all>
+#   capturectl status
+#   capturectl list
+#
+# The phone's WireGuard tunnel must point at this box (port in the config).
+# Android tunnels are switched on at start and off at stop when the config
+# names the tunnel and the WireGuard app's Settings > "Allow remote control
+# apps" is on. iOS tunnels must be switched by hand.
+
+set -euo pipefail
+
+CONF="${CAPTURECTL_CONF:-$HOME/lab/capture.conf}"
+ROOT="${CAPTURECTL_DIR:-$HOME/lab/captures}"
+STATE="$ROOT/.active"
+WG_DIR="${CAPTURECTL_WG_DIR:-$HOME/.mitmproxy}"
+ANDROID_TCPDUMP="${CAPTURECTL_ANDROID_TCPDUMP:-/data/local/tmp/tcpdump}"
+# shellcheck disable=SC2016  # literal $ in the Android class name
+WG_RECEIVER='com.wireguard.android/.model.TunnelManager$IntentReceiver'
+
+die()  { echo "capturectl: $*" >&2; exit 1; }
+log()  { echo "[$(date +%H:%M:%S)] $*" >&2; }
+warn() { echo "[$(date +%H:%M:%S)] warning: $*" >&2; }
+
+# ---------- config ----------
+# Lines: <name> <android|ios> <serial-or-udid> <wireguard-port> <android-tunnel-name|->
+entries() {
+  [[ -f $CONF ]] || die "no config at $CONF (copy capture.conf.example there)"
+  grep -Ev '^[[:space:]]*(#|$)' "$CONF" || true
+}
+load() {
+  local line
+  line=$(entries | awk -v n="$1" '$1 == n { print; exit }')
+  [[ -n $line ]] || die "unknown phone '$1' (see: capturectl list)"
+  read -r NAME TYPE SERIAL PORT TUNNEL <<<"$line"
+  TUNNEL=${TUNNEL:--}
+  [[ $TYPE == android || $TYPE == ios ]] || die "$NAME: type must be android or ios"
+  WG_CONF="$WG_DIR/wg-$NAME.conf"
+}
+
+alive() { [[ -n ${1:-} ]] && kill -0 "$1" 2>/dev/null; }
+port_busy() { [[ -n $(ss -Hlun "sport = :$1" 2>/dev/null) ]]; }
+
+# Start a command fully detached (own session, normal signal handling) and
+# record its PID in $1.
+spawn() {
+  local pidfile=$1; shift
+  setsid -f bash -c 'echo $$ > "$0"; exec "$@"' "$pidfile" "$@"
+  local i
+  for i in $(seq 1 50); do [[ -s $pidfile ]] && return 0; sleep 0.1; done
+  die "could not start: $*"
+}
+
+stop_pid() {  # stop_pid <pid> <seconds>
+  local pid=$1 wait=$2 i
+  alive "$pid" || return 0
+  kill -INT "$pid" 2>/dev/null || true
+  for ((i = 0; i < wait * 2; i++)); do alive "$pid" || return 0; sleep 0.5; done
+  kill -TERM "$pid" 2>/dev/null || true
+  sleep 2
+  alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+}
+
+tunnel() {  # tunnel up|down  (Android only, best effort)
+  [[ $TYPE == android && $TUNNEL != - ]] || return 0
+  local action=SET_TUNNEL_UP
+  [[ $1 == down ]] && action=SET_TUNNEL_DOWN
+  if adb -s "$SERIAL" shell am broadcast -a "com.wireguard.android.action.$action" \
+       -n "'$WG_RECEIVER'" -e tunnel "'$TUNNEL'" >/dev/null 2>&1; then
+    log "$NAME: WireGuard tunnel '$TUNNEL' $1"
+  else
+    warn "$NAME: could not switch tunnel '$TUNNEL' $1 - switch it on the phone"
+  fi
+}
+
+# ---------- commands ----------
+cmd_list() { entries | awk '{ printf "%-10s %-8s %-28s port %s\n", $1, $2, $3, $4 }'; }
+
+cmd_start() {
+  local phone="" label="run" app="" first=1
+  while (($#)); do
+    case $1 in
+      --app) app=${2:-}; shift ;;
+      *) if ((first)); then phone=$1; first=0; else label=$1; fi ;;
+    esac
+    shift
+  done
+  [[ -n $phone ]] || die "usage: capturectl start <phone> [label] [--app <id>]"
+  load "$phone"
+  label=${label//[^A-Za-z0-9._-]/_}
+
+  mkdir -p "$STATE"
+  if [[ -f $STATE/$NAME ]]; then
+    die "$NAME is already capturing into $(cat "$STATE/$NAME") - run: capturectl stop $NAME"
+  fi
+  [[ -f $WG_CONF ]] || die "$NAME: no WireGuard config at $WG_CONF"
+  port_busy "$PORT" && die "port $PORT is in use (is mitmweb still running?)"
+  command -v mitmdump >/dev/null || die "mitmdump not found"
+
+  local dir; dir="$ROOT/$(date +%Y%m%d-%H%M%S)-$NAME-$label"
+  mkdir -p "$dir"
+
+  log "$NAME: starting mitmproxy on udp/$PORT"
+  SSLKEYLOGFILE="$dir/sslkeys.log" spawn "$dir/mitmdump.pid" \
+    mitmdump --mode "wireguard:$WG_CONF@$PORT" \
+      -w "$dir/flows.mitm" --set "hardump=$dir/traffic.har" \
+      --set termlog_verbosity=warn >"$dir/mitmdump.log" 2>&1
+  sleep 3
+  if ! alive "$(cat "$dir/mitmdump.pid")"; then
+    tail -5 "$dir/mitmdump.log" >&2 || true
+    die "$NAME: mitmdump exited - see $dir/mitmdump.log"
+  fi
+
+  local pcap="none"
+  if [[ $TYPE == ios ]]; then
+    if command -v pymobiledevice3 >/dev/null; then
+      spawn "$dir/pcap.pid" env -u SUDO_USER \
+        pymobiledevice3 pcap --udid "$SERIAL" --out "$dir/device.pcap" >"$dir/pcap.log" 2>&1
+      pcap="pymobiledevice3"
+    else
+      warn "$NAME: pymobiledevice3 not found - no device PCAP"
+    fi
+  else
+    if adb -s "$SERIAL" shell su -c "test -x $ANDROID_TCPDUMP" >/dev/null 2>&1; then
+      spawn "$dir/pcap.pid" bash -c \
+        'exec adb -s "$1" exec-out su -c "$2 -i any -U -s 0 -w - 2>/dev/null" > "$3" 2> "$4"' \
+        _ "$SERIAL" "$ANDROID_TCPDUMP" "$dir/device.pcap" "$dir/pcap.log"
+      pcap="tcpdump"
+    else
+      warn "$NAME: no root tcpdump at $ANDROID_TCPDUMP - HAR and flows only"
+    fi
+  fi
+  if [[ $pcap != none ]]; then
+    sleep 2
+    alive "$(cat "$dir/pcap.pid")" || { warn "$NAME: device capture exited - see $dir/pcap.log"; pcap="failed"; }
+  fi
+
+  tunnel up
+  [[ $TYPE == ios ]] && log "$NAME: switch the WireGuard tunnel ON on the iPhone if it isn't already"
+
+  jq -n --arg phone "$NAME" --arg type "$TYPE" --arg serial "$SERIAL" --arg label "$label" \
+        --arg app "$app" --arg pcap "$pcap" --arg started "$(date -Is)" \
+        '{phone:$phone,type:$type,serial:$serial,label:$label,app:$app,device_pcap:$pcap,started:$started}' \
+        >"$dir/meta.json"
+  echo "$dir" >"$STATE/$NAME"
+  log "$NAME: capturing"
+  echo "$dir"
+}
+
+stop_one() {
+  load "$1"
+  [[ -f $STATE/$NAME ]] || { log "$NAME: not capturing"; return 0; }
+  local dir; dir=$(cat "$STATE/$NAME")
+
+  tunnel down
+  if [[ -f $dir/pcap.pid ]]; then
+    if [[ $TYPE == android ]]; then
+      adb -s "$SERIAL" shell su -c "pkill -INT -f $ANDROID_TCPDUMP" >/dev/null 2>&1 || true
+    fi
+    stop_pid "$(cat "$dir/pcap.pid")" 10
+  fi
+  # SIGINT lets mitmdump finish writing flows and the HAR file.
+  stop_pid "$(cat "$dir/mitmdump.pid")" 30
+
+  if [[ -f $dir/meta.json ]]; then
+    local tmp; tmp=$(mktemp)
+    jq --arg stopped "$(date -Is)" '. + {stopped:$stopped}' "$dir/meta.json" >"$tmp" && mv "$tmp" "$dir/meta.json"
+  fi
+  rm -f "$STATE/$NAME"
+  [[ $TYPE == ios ]] && log "$NAME: switch the WireGuard tunnel OFF on the iPhone, or it has no internet"
+  log "$NAME: stopped"
+  # shellcheck disable=SC2012
+  ls -lh "$dir" | awk 'NR > 1 && $NF !~ /\.pid$/ { printf "  %-8s %s\n", $5, $NF }' >&2
+  echo "$dir"
+}
+
+cmd_stop() {
+  local target=${1:-}
+  [[ -n $target ]] || die "usage: capturectl stop <phone|all>"
+  if [[ $target == all ]]; then
+    local f
+    shopt -s nullglob
+    for f in "$STATE"/*; do stop_one "$(basename "$f")"; done
+  else
+    stop_one "$target"
+  fi
+}
+
+cmd_status() {
+  shopt -s nullglob
+  local f any=0 dir name mpid ppid
+  for f in "$STATE"/*; do
+    any=1
+    name=$(basename "$f"); dir=$(cat "$f")
+    mpid=$(cat "$dir/mitmdump.pid" 2>/dev/null || true)
+    ppid=$(cat "$dir/pcap.pid" 2>/dev/null || true)
+    printf "%-10s mitmdump:%-8s pcap:%-8s %s\n" "$name" \
+      "$(alive "$mpid" && echo up || echo DOWN)" \
+      "$(if [[ -z $ppid ]]; then echo none; elif alive "$ppid"; then echo up; else echo DOWN; fi)" "$dir"
+  done
+  ((any)) || echo "no captures running"
+}
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+case ${1:-help} in
+  start)  shift; cmd_start "$@" ;;
+  stop)   shift; cmd_stop "$@" ;;
+  status) cmd_status ;;
+  list)   cmd_list ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command '$1' (try: capturectl help)" ;;
+esac

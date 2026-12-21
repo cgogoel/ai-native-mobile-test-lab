@@ -1,0 +1,750 @@
+"""lab-mcp: MCP server for the mobile test lab.
+
+Gives any MCP client (Claude Code, LM Studio, other front-ends) a fixed set of
+lab tools: power phones on and off, record traffic, drive apps, take
+screenshots, and analyse runs. It wraps phonectl, capturectl, adb and
+pymobiledevice3. There is deliberately no tool that runs arbitrary commands:
+the safety rules live here, in code, so they hold for every model.
+
+Run:
+  lab-mcp                         stdio (for clients that launch it, e.g. over SSH)
+  lab-mcp --http --host <ip>      Streamable HTTP with a bearer token
+                                  (token in ~/.config/lab-mcp/token)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import threading
+import time
+import xml.etree.ElementTree as ET
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from mcp.server.fastmcp import FastMCP, Image
+from pydantic import BaseModel
+
+HOME = Path.home()
+LAB = Path(os.environ.get("LAB_DIR", HOME / "lab"))
+CAPTURES = LAB / "captures"
+DEVICES_CONF = Path(os.environ.get("PHONECTL_CONF", LAB / "devices.conf"))
+CAPTURE_CONF = Path(os.environ.get("CAPTURECTL_CONF", LAB / "capture.conf"))
+TOKEN_FILE = HOME / ".config" / "lab-mcp" / "token"
+
+# Tools installed per user (frida, pymobiledevice3, mitmproxy) live here; an
+# SSH command or systemd unit may not have it on PATH.
+os.environ["PATH"] = f"{HOME / '.local/bin'}:/usr/local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
+# pymobiledevice3 keeps its files in the sudo caller's home when SUDO_USER is set.
+for _v in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND"):
+    os.environ.pop(_v, None)
+
+APP_ID = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_-]+)+$")
+LABEL = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+KEYS = {
+    "back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "enter": "KEYCODE_ENTER",
+    "recents": "KEYCODE_APP_SWITCH", "delete": "KEYCODE_DEL", "tab": "KEYCODE_TAB",
+    "wakeup": "KEYCODE_WAKEUP", "escape": "KEYCODE_ESCAPE",
+}
+# Background hosts every Android phone talks to; reported separately.
+BACKGROUND_HOSTS = re.compile(
+    r"(^|\.)(googleapis\.com|gvt1\.com|gvt2\.com|gstatic\.com|google\.com|"
+    r"android\.com|wireguard\.com|apple\.com|icloud\.com|mzstatic\.com)$"
+)
+
+# Apps reset_app must never clear: lab tooling and core system components.
+PROTECTED_APPS = {
+    "android", "com.topjohnwu.magisk", "com.wireguard.android",
+    "com.android.systemui", "com.android.settings", "com.android.phone",
+    "com.android.shell", "com.android.vending", "com.android.launcher3",
+    "com.android.packageinstaller", "com.android.permissioncontroller",
+    "com.android.networkstack", "com.android.bluetooth", "com.android.nfc",
+    "com.google.android.gms", "com.google.android.gsf",
+    "com.google.android.apps.nexuslauncher", "com.google.android.permissioncontroller",
+    "com.google.android.packageinstaller", "com.motorola.launcher3",
+}
+PROTECTED_PREFIXES = ("com.android.providers.", "com.android.server.", "com.google.android.networkstack")
+
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+class LabError(Exception):
+    """An error to report back to the model as a tool failure."""
+
+
+# ---------------------------------------------------------------- helpers
+def run(cmd: list[str], timeout: float = 120, check: bool = True) -> subprocess.CompletedProcess:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise LabError(f"{cmd[0]} is not installed on the box") from None
+    except subprocess.TimeoutExpired:
+        raise LabError(f"timed out after {timeout:.0f}s: {' '.join(cmd[:4])} ...") from None
+    if check and p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip().splitlines()[-5:]
+        raise LabError(f"{' '.join(cmd[:3])} failed: " + " | ".join(msg))
+    return p
+
+
+def conf_rows(path: Path) -> list[list[str]]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            rows.append(line.split())
+    return rows
+
+
+def phones() -> dict[str, dict[str, Any]]:
+    """Merge capture.conf (all phones) and devices.conf (Android power info)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in conf_rows(CAPTURE_CONF):
+        if len(r) >= 4:
+            out[r[0]] = {"name": r[0], "type": r[1], "serial": r[2], "wg_port": int(r[3]),
+                         "power": "manual" if r[1] == "ios" else "none"}
+    for r in conf_rows(DEVICES_CONF):
+        if len(r) >= 2:
+            p = out.setdefault(r[0], {"name": r[0], "type": "android", "serial": r[1], "wg_port": None})
+            hard = len(r) >= 4 and r[2] != "-" and r[3] != "-"
+            p["power"] = "hard" if hard else "soft"
+    return out
+
+
+def phone(name: str, kind: str | None = None) -> dict[str, Any]:
+    p = phones().get(name)
+    if not p:
+        raise LabError(f"unknown phone '{name}'. Known: {', '.join(phones()) or 'none'}")
+    if kind and p["type"] != kind:
+        raise LabError(f"{name} is {p['type']}; this tool is for {kind} phones")
+    return p
+
+
+def lock(name: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(name, threading.Lock())
+
+
+def adb(p: dict[str, Any], *args: str, timeout: float = 60, check: bool = True) -> str:
+    return run(["adb", "-s", p["serial"], *args], timeout=timeout, check=check).stdout
+
+
+def check_app_id(app: str) -> str:
+    if not APP_ID.match(app):
+        raise LabError(f"'{app}' doesn't look like a package or bundle id")
+    return app
+
+
+def check_url(url: str) -> str:
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.netloc:
+        raise LabError("only http:// and https:// URLs are allowed")
+    return url
+
+
+def run_dir(run: str) -> Path:
+    """Resolve a run folder name or path, and keep it inside the captures folder."""
+    d = Path(run) if run.startswith("/") else CAPTURES / run
+    d = d.resolve()
+    if CAPTURES.resolve() not in d.parents or not d.is_dir():
+        raise LabError(f"no run folder '{run}' under {CAPTURES}")
+    return d
+
+
+def active_run(name: str) -> Path | None:
+    f = CAPTURES / ".active" / name
+    return Path(f.read_text().strip()) if f.exists() else None
+
+
+def android_state(p: dict[str, Any]) -> str:
+    for line in run(["adb", "devices"], check=False).stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == p["serial"]:
+            return parts[1]
+    return "absent"
+
+
+def ios_state(p: dict[str, Any]) -> str:
+    r = run(["idevice_id", "-l"], check=False, timeout=15)
+    return "connected" if p["serial"] in r.stdout.split() else "absent"
+
+
+# ---------------------------------------------------------------- UI helpers
+_BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def ui_elements(p: dict[str, Any]) -> list[dict[str, Any]]:
+    adb(p, "shell", "uiautomator", "dump", "/sdcard/lab-ui.xml", timeout=30)
+    xml = adb(p, "exec-out", "cat", "/sdcard/lab-ui.xml", timeout=30)
+    start = xml.find("<?xml")
+    root = ET.fromstring(xml[start:] if start >= 0 else xml)
+    els = []
+    for n in root.iter("node"):
+        a = n.attrib
+        text = a.get("text", "").strip()
+        desc = a.get("content-desc", "").strip()
+        rid = a.get("resource-id", "").split("/")[-1]
+        clickable = a.get("clickable") == "true"
+        if not (text or desc or (clickable and rid)):
+            continue
+        m = _BOUNDS.match(a.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        if x2 <= x1 or y2 <= y1:
+            continue
+        els.append({"i": len(els), "text": text, "desc": desc, "id": rid,
+                    "clickable": clickable, "x": (x1 + x2) // 2, "y": (y1 + y2) // 2})
+    return els
+
+
+# ---------------------------------------------------------------- analysis
+def analyse(d: Path, top: int = 40) -> dict[str, Any]:
+    res: dict[str, Any] = {"run": d.name, "folder": str(d)}
+    meta = d / "meta.json"
+    if meta.exists():
+        res["meta"] = json.loads(meta.read_text())
+
+    har = d / "traffic.har"
+    if har.exists():
+        entries = json.loads(har.read_text()).get("log", {}).get("entries", [])
+        hosts: Counter[str] = Counter()
+        plain: list[str] = []
+        for e in entries:
+            url = e.get("request", {}).get("url", "")
+            u = urlsplit(url)
+            hosts[u.hostname or "?"] += 1
+            if u.scheme == "http":
+                plain.append(f"{u.hostname}{u.path}"[:120])
+        app_hosts = {h: c for h, c in hosts.items() if not BACKGROUND_HOSTS.search(h)}
+        bg_hosts = {h: c for h, c in hosts.items() if BACKGROUND_HOSTS.search(h)}
+        res["requests"] = len(entries)
+        res["hosts_total"] = len(hosts)
+        res["hosts"] = Counter(app_hosts).most_common(top)
+        res["background_hosts"] = Counter(bg_hosts).most_common(15)
+        res["plain_http"] = {"count": len(plain), "examples": sorted(set(plain))[:10]}
+
+    log = d / "mitmdump.log"
+    if log.exists():
+        fails: Counter[str] = Counter()
+        pat = re.compile(r"Client TLS handshake failed.*?for ([A-Za-z0-9.-]+)|"
+                         r"(?:server|client) ([A-Za-z0-9.-]+):\d+.*TLS handshake failed", re.I)
+        for line in log.read_text(errors="replace").splitlines():
+            if "handshake failed" in line.lower():
+                m = pat.search(line)
+                host = next((g for g in (m.groups() if m else ()) if g), None)
+                fails[host or "unknown"] += 1
+        res["tls_failures"] = fails.most_common(20)
+
+    pcap = d / "device.pcap"
+    if pcap.exists() and pcap.stat().st_size > 24:
+        r = run(["tshark", "-r", str(pcap), "-Y", "dns.flags.response==0",
+                 "-T", "fields", "-e", "dns.qry.name"], timeout=180, check=False)
+        if r.returncode == 0:
+            res["dns_queries"] = Counter(x for x in r.stdout.split() if x).most_common(top)
+        else:
+            res["dns_error"] = (r.stderr.strip().splitlines() or ["tshark failed"])[-1]
+    res["files"] = sorted(f.name for f in d.iterdir() if f.is_file() and not f.name.endswith(".pid"))
+    return res
+
+
+# ---------------------------------------------------------------- server
+mcp = FastMCP(
+    "lab",
+    instructions=(
+        "Mobile test lab. Call list_phones first. For a normal test, prefer "
+        "run_traffic_test: it starts the phone and the capture, runs your steps, "
+        "and always stops both. For exploring, use start_phone, start_capture, "
+        "the driving tools, then stop_capture and stop_phone - always stop both "
+        "when you finish. iPhone WireGuard tunnels must be switched on and off "
+        "by the person; tell them when. Never put tokens or personal data from "
+        "captures in replies: describe them instead."
+    ),
+)
+
+
+@mcp.tool()
+def list_phones() -> list[dict[str, Any]]:
+    """List the lab's phones with their type, state, power control and whether a capture is running."""
+    out = []
+    for p in phones().values():
+        st = android_state(p) if p["type"] == "android" else ios_state(p)
+        out.append({**p, "state": st,
+                    "capturing": str(active_run(p["name"])) if active_run(p["name"]) else None})
+    return out
+
+
+@mcp.tool()
+def start_phone(phone_name: str) -> str:
+    """Power on or unpark an Android phone and wait until it's ready. For an iPhone, says what the person must do."""
+    p = phone(phone_name)
+    if p["type"] == "ios":
+        return f"{phone_name} can't be powered remotely. State: {ios_state(p)}. Ask the person to unlock it if the test needs the screen."
+    with lock(phone_name):
+        r = run(["phonectl", "start", phone_name], timeout=240)
+    return (r.stderr + r.stdout).strip() or f"{phone_name} ready"
+
+
+@mcp.tool()
+def stop_phone(phone_name: str, soft: bool = False) -> str:
+    """Power off an Android phone (or park it: airplane mode on, screen off, when soft=True or no hub is set up)."""
+    phone(phone_name, "android")
+    if active_run(phone_name):
+        raise LabError(f"{phone_name} is still capturing - call stop_capture first")
+    with lock(phone_name):
+        r = run(["phonectl", "stop", phone_name] + (["--soft"] if soft else []), timeout=120)
+    return (r.stderr + r.stdout).strip()
+
+
+@mcp.tool()
+def start_frida(phone_name: str) -> str:
+    """(Re)start frida-server on a rooted Android phone and check it answers."""
+    phone(phone_name, "android")
+    r = run(["phonectl", "frida", phone_name], timeout=60)
+    return (r.stderr + r.stdout).strip()
+
+
+@mcp.tool()
+def start_capture(phone_name: str, label: str, app_id: str | None = None) -> str:
+    """Start recording a phone's traffic (decrypted HTTP(S), HAR, and an on-phone PCAP where supported). Returns the run folder."""
+    p = phone(phone_name)
+    if not LABEL.match(label):
+        raise LabError("label: 1-40 letters, digits, '.', '_' or '-'")
+    args = ["capturectl", "start", phone_name, label]
+    if app_id:
+        args += ["--app", check_app_id(app_id)]
+    r = run(args, timeout=60)
+    folder = r.stdout.strip().splitlines()[-1]
+    note = ""
+    if p["type"] == "ios":
+        note = " The person must switch the iPhone's WireGuard tunnel ON now."
+    return f"capturing into {folder}.{note}"
+
+
+@mcp.tool()
+def stop_capture(phone_name: str) -> dict[str, Any]:
+    """Stop recording a phone's traffic. Returns the run folder and its files."""
+    p = phone(phone_name)
+    r = run(["capturectl", "stop", phone_name], timeout=90)
+    folder = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else None
+    res: dict[str, Any] = {"log": r.stderr.strip()}
+    if folder and Path(folder).is_dir():
+        res["run"] = Path(folder).name
+        res["files"] = sorted(f.name for f in Path(folder).iterdir() if not f.name.endswith(".pid"))
+    if p["type"] == "ios":
+        res["note"] = "Ask the person to switch the iPhone's WireGuard tunnel OFF."
+    return res
+
+
+@mcp.tool()
+def capture_status() -> str:
+    """Show which phones are capturing right now."""
+    return run(["capturectl", "status"]).stdout.strip()
+
+
+@mcp.tool()
+def launch_app(phone_name: str, app_id: str) -> str:
+    """Launch an app by package name (Android) or bundle id (iPhone)."""
+    p = phone(phone_name)
+    check_app_id(app_id)
+    if p["type"] == "android":
+        adb(p, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1")
+    else:
+        run(["pymobiledevice3", "developer", "dvt", "launch", app_id, "--tunnel", p["serial"]], timeout=60)
+    return f"launched {app_id} on {phone_name}"
+
+
+@mcp.tool()
+def stop_app(phone_name: str, app_id: str) -> str:
+    """Force-stop an Android app."""
+    p = phone(phone_name, "android")
+    adb(p, "shell", "am", "force-stop", check_app_id(app_id))
+    return f"stopped {app_id}"
+
+
+@mcp.tool()
+def reset_app(phone_name: str, app_id: str) -> str:
+    """Clear an Android app's data (fresh install state). Only for the app under test."""
+    p = phone(phone_name, "android")
+    check_app_id(app_id)
+    if app_id in PROTECTED_APPS or app_id.startswith(PROTECTED_PREFIXES):
+        raise LabError(f"{app_id} is lab or system tooling and can't be reset")
+    adb(p, "shell", "pm", "clear", app_id)
+    return f"cleared data for {app_id}"
+
+
+@mcp.tool()
+def list_apps(phone_name: str, filter_text: str = "") -> list[str]:
+    """List installed third-party apps (Android packages or iPhone bundle ids), optionally filtered."""
+    p = phone(phone_name)
+    if p["type"] == "android":
+        ids = [ln.removeprefix("package:").strip() for ln in adb(p, "shell", "pm", "list", "packages", "-3").splitlines()]
+    else:
+        out = run(["pymobiledevice3", "apps", "list", "--udid", p["serial"]], timeout=60).stdout
+        try:
+            ids = list(json.loads(out).keys())
+        except json.JSONDecodeError:
+            ids = re.findall(r'"([A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)"\s*:', out)
+    ids = sorted(i for i in ids if i and filter_text.lower() in i.lower())
+    return ids
+
+
+@mcp.tool()
+def open_url(phone_name: str, url: str) -> str:
+    """Open a web URL on an Android phone in its default browser."""
+    p = phone(phone_name, "android")
+    adb(p, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shlex.quote(check_url(url)))
+    return f"opened {url}"
+
+
+@mcp.tool(structured_output=False)
+def screenshot(phone_name: str):
+    """Take a screenshot. Saved into the active run folder (or captures/screens) and returned as an image."""
+    p = phone(phone_name)
+    folder = active_run(phone_name)
+    out_dir = (folder / "screens") if folder else (CAPTURES / "screens")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{phone_name}-{datetime.now():%Y%m%d-%H%M%S}.png"
+    if p["type"] == "android":
+        data = subprocess.run(["adb", "-s", p["serial"], "exec-out", "screencap", "-p"],
+                              capture_output=True, timeout=30).stdout
+        if not data.startswith(b"\x89PNG"):
+            raise LabError("screenshot failed - is the phone on and unlocked?")
+        out.write_bytes(data)
+    else:
+        run(["pymobiledevice3", "developer", "dvt", "screenshot", str(out), "--tunnel", p["serial"]], timeout=60)
+    return [f"saved {out}", Image(path=out)]
+
+
+@mcp.tool()
+def ui_tree(phone_name: str) -> list[dict[str, Any]]:
+    """List the visible text, labels and buttons on an Android screen with their tap coordinates."""
+    return ui_elements(phone(phone_name, "android"))
+
+
+@mcp.tool()
+def tap(phone_name: str, x: int, y: int) -> str:
+    """Tap the Android screen at pixel coordinates (from ui_tree or a screenshot)."""
+    p = phone(phone_name, "android")
+    adb(p, "shell", "input", "tap", str(int(x)), str(int(y)))
+    return f"tapped {x},{y}"
+
+
+@mcp.tool()
+def tap_text(phone_name: str, text: str, exact: bool = False) -> str:
+    """Tap the first on-screen element whose text or label contains the given text (Android)."""
+    p = phone(phone_name, "android")
+    want = text.strip().lower()
+    for e in ui_elements(p):
+        for cand in (e["text"], e["desc"]):
+            c = cand.lower()
+            if (c == want) if exact else (want in c):
+                adb(p, "shell", "input", "tap", str(e["x"]), str(e["y"]))
+                return f"tapped '{cand}' at {e['x']},{e['y']}"
+    raise LabError(f"no element with text '{text}' on screen - check ui_tree")
+
+
+# Buttons that move past welcome, consent and sign-in screens without signing in
+# or granting anything beyond what's needed to use the app.
+DISMISS_TEXTS = [
+    "accept & continue", "accept and continue", "use without an account",
+    "continue without an account", "no thanks", "no, thanks", "not now", "skip",
+    "maybe later", "got it", "dismiss", "close", "continue", "ok",
+]
+
+
+def dismiss(p: dict[str, Any], rounds: int = 5) -> list[str]:
+    tapped: list[str] = []
+    last: tuple[str, int, int] | None = None
+    for _ in range(max(1, min(rounds, 10))):
+        hit = None
+        els = ui_elements(p)
+        for want in DISMISS_TEXTS:
+            for e in els:
+                label = (e["text"] or e["desc"]).strip()
+                if label.lower() == want:
+                    hit = (label, e)
+                    break
+            if hit:
+                break
+        if not hit:
+            break
+        key = (hit[0], hit[1]["x"], hit[1]["y"])
+        if tapped and key == last:
+            break  # the same button is still there after tapping it: stop, don't loop
+        last = key
+        adb(p, "shell", "input", "tap", str(hit[1]["x"]), str(hit[1]["y"]))
+        tapped.append(hit[0])
+        time.sleep(2)
+    return tapped
+
+
+@mcp.tool()
+def dismiss_dialogs(phone_name: str, rounds: int = 5) -> str:
+    """Tap through welcome, consent and sign-in prompts (e.g. 'Accept & continue', 'Use without an
+    account', 'No thanks') until none are left (Android). Never signs in."""
+    tapped = dismiss(phone(phone_name, "android"), rounds)
+    return f"tapped: {', '.join(tapped)}" if tapped else "no dialogs found"
+
+
+@mcp.tool()
+def type_text(phone_name: str, text: str) -> str:
+    """Type text into the focused field on an Android phone."""
+    p = phone(phone_name, "android")
+    if len(text) > 500:
+        raise LabError("text too long (max 500 characters)")
+    escaped = shlex.quote(text.replace(" ", "%s"))
+    adb(p, "shell", "input", "text", escaped)
+    return f"typed {len(text)} characters"
+
+
+@mcp.tool()
+def press_key(phone_name: str, key: Literal["back", "home", "enter", "recents", "delete", "tab", "wakeup", "escape"]) -> str:
+    """Press a key on an Android phone."""
+    p = phone(phone_name, "android")
+    adb(p, "shell", "input", "keyevent", KEYS[key])
+    return f"pressed {key}"
+
+
+@mcp.tool()
+def swipe(phone_name: str, direction: Literal["up", "down", "left", "right"]) -> str:
+    """Swipe the Android screen (up scrolls content down the page)."""
+    p = phone(phone_name, "android")
+    size = adb(p, "shell", "wm", "size")
+    m = re.search(r"(\d+)x(\d+)", size.split("Override size:")[-1])
+    w, h = (int(m.group(1)), int(m.group(2))) if m else (1080, 2340)
+    cx, cy = w // 2, h // 2
+    dx, dy = {"up": (0, -h // 3), "down": (0, h // 3), "left": (-w // 3, 0), "right": (w // 3, 0)}[direction]
+    adb(p, "shell", "input", "swipe", str(cx - dx // 2), str(cy - dy // 2), str(cx + dx // 2), str(cy + dy // 2), "300")
+    return f"swiped {direction}"
+
+
+@mcp.tool()
+def wait(seconds: float) -> str:
+    """Wait (up to 120 seconds), e.g. to let a page load or traffic settle."""
+    s = max(0.0, min(float(seconds), 120.0))
+    time.sleep(s)
+    return f"waited {s:.0f}s"
+
+
+@mcp.tool()
+def list_runs(limit: int = 15) -> list[dict[str, Any]]:
+    """List recent capture runs, newest first."""
+    runs = sorted((d for d in CAPTURES.iterdir() if d.is_dir() and d.name[:8].isdigit()), reverse=True)
+    out = []
+    for d in runs[:max(1, min(limit, 100))]:
+        meta = {}
+        if (d / "meta.json").exists():
+            meta = json.loads((d / "meta.json").read_text())
+        out.append({"run": d.name, "phone": meta.get("phone"), "app": meta.get("app"),
+                    "started": meta.get("started"), "stopped": meta.get("stopped"),
+                    "has_summary": (d / "summary.md").exists()})
+    return out
+
+
+@mcp.tool()
+def analyse_run(run: str) -> dict[str, Any]:
+    """Analyse a run: hosts contacted (app vs background), plain-HTTP requests, TLS failures (possible pinning), DNS lookups."""
+    return analyse(run_dir(run))
+
+
+@mcp.tool()
+def read_run_file(run: str, file_name: Literal["summary.md", "meta.json", "mitmdump.log", "pcap.log", "steps.json"],
+                  max_chars: int = 20000) -> str:
+    """Read a small text file from a run folder."""
+    f = run_dir(run) / file_name
+    if not f.exists():
+        raise LabError(f"{file_name} not in this run")
+    return f.read_text(errors="replace")[: max(1000, min(max_chars, 200000))]
+
+
+@mcp.tool()
+def write_summary(run: str, markdown: str) -> str:
+    """Save summary.md in a run folder (overwrites)."""
+    d = run_dir(run)
+    (d / "summary.md").write_text(markdown)
+    return f"wrote {d / 'summary.md'}"
+
+
+class Step(BaseModel):
+    action: Literal["open_url", "launch_app", "wait", "tap", "tap_text", "type_text",
+                    "press_key", "swipe", "screenshot", "dismiss_dialogs"]
+    optional: bool = False
+    url: str | None = None
+    app_id: str | None = None
+    seconds: float | None = None
+    x: int | None = None
+    y: int | None = None
+    text: str | None = None
+    key: str | None = None
+    direction: str | None = None
+
+
+@mcp.tool()
+def run_traffic_test(
+    phone_name: str,
+    label: str,
+    steps: list[Step],
+    app_id: str | None = None,
+    reset_app_first: bool = False,
+    capture_first_run: bool = True,
+    settle_seconds: float = 5,
+    keep_phone_on: bool = False,
+) -> dict[str, Any]:
+    """Run a whole traffic test in one call: start the phone, optionally reset the app, start
+    the capture, run the steps in order, let traffic settle, stop the capture and the phone,
+    and return the analysis. Capture and phone are always stopped, even if a step fails.
+
+    With reset_app_first, the app is cleared, launched and its first-run screens
+    (welcome, consent, sign-in prompts) tapped through without signing in, so the steps
+    begin from a usable app. By default (capture_first_run=true) this happens inside the
+    capture, so traffic sent before consent is recorded; set capture_first_run=false to
+    keep it out of the capture for a cleaner baseline.
+
+    Step actions: open_url(url), launch_app(app_id), wait(seconds), tap(x,y), tap_text(text),
+    type_text(text), press_key(key), swipe(direction), screenshot, dismiss_dialogs.
+    Set optional=true on a step that may not apply (e.g. a button that might not appear);
+    if it fails it's logged as skipped, not as an error.
+    Android steps only; on an iPhone, only launch_app, wait and screenshot work.
+    """
+    p = phone(phone_name)
+    log: list[dict[str, Any]] = []
+    started_capture = False
+    folder: str | None = None
+    errors: list[str] = []
+
+    def first_run(when: str) -> None:
+        launch_app(phone_name, app_id or "")
+        time.sleep(4)
+        tapped = dismiss(p)
+        log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
+                    "action": f"first-run screens ({when})",
+                    "result": f"tapped: {', '.join(tapped)}" if tapped else "none found"})
+
+    try:
+        if p["type"] == "android":
+            start_phone(phone_name)
+            if reset_app_first and app_id:
+                reset_app(phone_name, app_id)
+                if not capture_first_run:
+                    first_run("before capture")
+        start_capture(phone_name, label, app_id)
+        started_capture = True
+        folder = str(active_run(phone_name)) if active_run(phone_name) else None
+        time.sleep(2)
+        if p["type"] == "android" and reset_app_first and app_id and capture_first_run:
+            first_run("recorded")
+        for i, s in enumerate(steps):
+            t = datetime.now().isoformat(timespec="seconds")
+            try:
+                if s.action == "open_url":
+                    r = open_url(phone_name, s.url or "")
+                elif s.action == "launch_app":
+                    r = launch_app(phone_name, s.app_id or app_id or "")
+                elif s.action == "wait":
+                    r = wait(s.seconds or 3)
+                elif s.action == "tap":
+                    r = tap(phone_name, s.x or 0, s.y or 0)
+                elif s.action == "tap_text":
+                    r = tap_text(phone_name, s.text or "")
+                elif s.action == "type_text":
+                    r = type_text(phone_name, s.text or "")
+                elif s.action == "press_key":
+                    r = press_key(phone_name, s.key or "back")  # type: ignore[arg-type]
+                elif s.action == "swipe":
+                    r = swipe(phone_name, s.direction or "up")  # type: ignore[arg-type]
+                elif s.action == "dismiss_dialogs":
+                    r = dismiss_dialogs(phone_name)
+                else:
+                    r = screenshot(phone_name)[0]
+                log.append({"step": i, "time": t, "action": s.action, "result": r})
+            except LabError as e:
+                if s.optional:
+                    log.append({"step": i, "time": t, "action": s.action, "skipped": str(e)})
+                else:
+                    log.append({"step": i, "time": t, "action": s.action, "error": str(e)})
+                    errors.append(f"step {i} ({s.action}): {e}")
+        time.sleep(max(0.0, min(settle_seconds, 60.0)))
+    except LabError as e:
+        errors.append(str(e))
+    finally:
+        if started_capture:
+            try:
+                res = stop_capture(phone_name)
+                folder = str(CAPTURES / res["run"]) if res.get("run") else folder
+            except LabError as e:
+                errors.append(f"stop_capture: {e}")
+        if p["type"] == "android" and not keep_phone_on:
+            try:
+                stop_phone(phone_name)
+            except LabError as e:
+                errors.append(f"stop_phone: {e}")
+    result: dict[str, Any] = {"steps": log, "errors": errors}
+    if folder and Path(folder).is_dir():
+        (Path(folder) / "steps.json").write_text(json.dumps(log, indent=2))
+        result["analysis"] = analyse(Path(folder))
+    if p["type"] == "ios":
+        result["note"] = "Remind the person to switch the iPhone's WireGuard tunnel OFF."
+    return result
+
+
+# ---------------------------------------------------------------- entry point
+def load_token(create: bool) -> str:
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text().strip()
+    if not create:
+        raise SystemExit(f"no token at {TOKEN_FILE}; run: lab-mcp --new-token")
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tok = secrets.token_urlsafe(32)
+    TOKEN_FILE.write_text(tok + "\n")
+    TOKEN_FILE.chmod(0o600)
+    return tok
+
+
+def serve_http(host: str, port: int) -> None:
+    import uvicorn
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse
+
+    token = load_token(create=False)
+    app = mcp.streamable_http_app()
+
+    class Bearer(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            got = request.headers.get("authorization", "")
+            if not secrets.compare_digest(got, f"Bearer {token}"):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return await call_next(request)
+
+    app.add_middleware(Bearer)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="lab-mcp", description="MCP server for the mobile test lab")
+    ap.add_argument("--http", action="store_true", help="serve Streamable HTTP instead of stdio")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (use the Tailscale IP)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--new-token", action="store_true", help="create (or show) the HTTP bearer token and exit")
+    a = ap.parse_args()
+    if a.new_token:
+        print(load_token(create=True))
+        return
+    if a.http:
+        serve_http(a.host, a.port)
+    else:
+        mcp.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

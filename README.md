@@ -1,0 +1,142 @@
+# AI-native mobile test lab
+
+Turn a small always-on Linux box into a mobile app test lab that AI agents
+can drive: Claude Code (from your phone or browser via Remote Control), a
+local model in LM Studio, or any other MCP client.
+
+Plug in Android phones and an iPhone, and an agent can power them on,
+reset and launch apps, tap through screens, record every request the phone
+makes (decrypted HTTPS, HAR, and an on-phone PCAP), and write up what it
+found.
+
+```
+  Claude (phone/web) ──Remote Control──┐
+  LM Studio / MCP client ──SSH or HTTP─┤
+                                       ▼
+                    ┌────────── test box (Ubuntu) ──────────┐
+                    │ lab-mcp  (tools + safety rules)       │
+                    │ phonectl · capturectl · adb · frida   │
+                    │ pymobiledevice3 · mitmproxy · tshark  │
+                    └───────┬───────────────────┬───────────┘
+                         USB│                   │WireGuard (per phone)
+                    Android phones, iPhone ─────┘ → mitmproxy → internet
+```
+
+## What a run looks like
+
+> Use the lab tools to run a traffic test on the pixel: app
+> com.android.chrome, reset it first. Open example.com, then wikipedia.org,
+> take a screenshot, then analyse the run and write the summary.
+
+The agent calls `run_traffic_test`, which starts the phone, clears the app,
+starts the capture, taps through the app's first-run screens (recorded, so
+pre-consent traffic shows up), runs the steps, then always stops the
+capture and the phone. Each run gets a folder:
+
+```
+~/lab/captures/20261221-123155-pixel-chrome-mcp/
+  traffic.har     decrypted HTTP(S)
+  flows.mitm      full mitmproxy flows
+  device.pcap     packets captured on the phone (rooted Android, iPhone)
+  sslkeys.log     TLS keys to decrypt device.pcap in Wireshark
+  steps.json      what was done and when
+  screens/        screenshots
+  summary.md      the agent's write-up
+```
+
+## Quick start
+
+Hardware: any small x86_64 or arm64 box (built on a Dell OptiPlex 3060 Micro,
+16 GB), a powered USB hub, test phones.
+
+1. Install **Ubuntu Server** (26.04 LTS or 24.04 LTS) with OpenSSH.
+2. On the box:
+   ```bash
+   git clone https://github.com/cgogoel/ai-native-mobile-test-lab.git
+   cd ai-native-mobile-test-lab
+   bash bootstrap.sh --tailscale --resize-disk
+   ```
+3. Follow the checklist it prints: sign in to Claude Code, then set up the
+   phones ([docs/phone-setup.md](docs/phone-setup.md)) and your Mac
+   ([docs/mac-setup.md](docs/mac-setup.md)).
+
+bootstrap.sh is safe to re-run. Options: `--lab-user NAME`, `--tailscale`,
+`--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`.
+
+Phone setup can't be fully automated: USB debugging and trust prompts,
+rooting (optional), WireGuard and the mitmproxy CA on each phone. The docs
+walk through each step.
+
+## What's in the box
+
+| Path | What it is |
+|---|---|
+| `bootstrap.sh` | One-command setup for a clean Ubuntu Server |
+| `mcp/server.py` | **lab-mcp**: the MCP server every agent uses (stdio or HTTP) |
+| `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
+| `scripts/capturectl` | Per-phone capture runs: mitmproxy over WireGuard + on-phone PCAP |
+| `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
+| `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
+| `system/` | udev rules, systemd units, AppArmor fix |
+| `client/` | Mac side: `phone-screen` (scrcpy over SSH), LM Studio MCP config |
+| `docs/` | Phone setup, Mac setup, troubleshooting |
+
+### lab-mcp tools
+
+`list_phones`, `start_phone`, `stop_phone`, `start_frida`, `start_capture`,
+`stop_capture`, `capture_status`, `launch_app`, `stop_app`, `reset_app`,
+`list_apps`, `open_url`, `screenshot` (returned as an image),
+`ui_tree`, `tap`, `tap_text`, `type_text`, `press_key`, `swipe`,
+`dismiss_dialogs`, `wait`, `list_runs`, `analyse_run`, `read_run_file`,
+`write_summary`, and `run_traffic_test` (a whole test in one call, which
+local models handle far more reliably than long tool chains).
+
+## Safety model
+
+- Agents run as an unprivileged `claude` user with no sudo.
+- lab-mcp has **no "run a command" tool**. Its rules are code, not prompts,
+  so they hold for any model: only http(s) URLs, phone names from the config,
+  file access limited to the captures folder, no resetting lab tooling or
+  system apps, and captures and phones always stopped at the end of a test.
+- lab-mcp and the iOS tunnel service are installed root-owned, so the agents
+  that use them can't edit them.
+- Claude Code's permissions (`lab/.claude/settings.json`) block `fastboot`
+  and `sudo`. Allowing all of `adb` is a deliberate trade-off for exploration;
+  remove it if you'd rather approve those commands.
+- Nothing listens on the network except SSH, the WireGuard capture ports
+  (LAN only), and optionally lab-mcp HTTP (Tailscale only, bearer token).
+- Captures contain whatever the phones send, including credentials. They
+  stay on the box; `CLAUDE.md` tells agents to describe sensitive values
+  rather than copy them.
+
+## Limits
+
+- **iPhone:** no UI automation (needs WebDriverAgent built in Xcode); the
+  agent asks you to tap. On a stock iPhone, apps that pin certificates stay
+  encrypted. The WireGuard tunnel has to be switched by hand.
+- **Stock Android:** most apps ignore user-installed CAs, so their HTTPS
+  stays encrypted. Root one phone for full visibility.
+- **Captures are device-wide:** background OS traffic is reported separately
+  but not attributed per app.
+- **Hard power-off** needs a USB hub that uhubctl can switch
+  ([compatible list](https://github.com/mvp/uhubctl)); otherwise phones are
+  "parked" (airplane mode, screen off) and stay on the charger.
+- Local models handle `run_traffic_test` well; open-ended investigation
+  (reading unfamiliar UIs, writing Frida hooks) works best with Claude.
+
+## Responsible use
+
+Test apps you own or are authorized to assess, on devices you control.
+Intercepting traffic from others' devices or accounts may be illegal where
+you are.
+
+## Roadmap
+
+- Mac companion app (manage the box and phones, start and watch tests)
+- `--json` output for phonectl/capturectl
+- Per-app traffic attribution on rooted Android
+- Wi-Fi access-point capture mode for full PCAP on stock phones
+
+## License
+
+MIT. See [LICENSE](LICENSE).

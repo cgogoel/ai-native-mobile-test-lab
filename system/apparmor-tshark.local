@@ -1,0 +1,5 @@
+# Installed as /etc/apparmor.d/local/tshark.
+# Ubuntu's tshark profile blocks reading captures under ~/lab.
+owner /home/*/lab/** rw,
+# Quiet a harmless denial
+@{PROC}/sys/vm/nr_hugepages r,
