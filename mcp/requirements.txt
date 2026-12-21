@@ -1,3 +1,4 @@
 mcp>=1.12,<2
 uvicorn
 pillow
+websockets>=12

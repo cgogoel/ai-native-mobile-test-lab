@@ -22,6 +22,10 @@ enforce the lab's safety rules and always clean up.
   `open_url`, `ui_tree`, `tap_text`, `tap`, `type_text`, `swipe`,
   `press_key`, `dismiss_dialogs`, `screenshot`, and finally `stop_capture`
   and `stop_phone`. Always stop both.
+- Web pages in Chrome (Android): use `web_page` (title, URL, text),
+  `web_links` (numbered links) and `web_click` (by number or text). They read
+  the page directly; `ui_tree` usually shows a browser page as one "Web View".
+- Never describe a screen you haven't actually been shown.
 - To navigate by looking at the screen, use `screenshot_marked` (numbered
   boxes on every element) then `tap_element <number>`. For a spot with no
   element (custom-drawn UI), use `tap` with `units: "pixels"` and coordinates

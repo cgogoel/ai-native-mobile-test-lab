@@ -92,7 +92,9 @@ walk through each step.
 `ui_tree`, `screenshot_marked` + `tap_element` (numbered boxes on the
 screenshot, so a model navigates by number, not coordinates), `tap`,
 `tap_text`, `type_text`, `press_key`, `swipe`,
-`dismiss_dialogs` (declines permission prompts), `start_wda`, `reset_safari`, `wait`, `list_runs`, `analyse_run` (hosts with the pages that referred them; client- vs
+`dismiss_dialogs` (declines permission prompts), `start_wda`, `reset_safari`,
+`web_page`, `web_links`, `web_click` (read and follow links on the page open in Chrome on
+Android, without needing to see the screen), `wait`, `list_runs`, `analyse_run` (hosts with the pages that referred them; client- vs
 server-side TLS failures), `read_run_file`,
 `write_summary`, and `run_traffic_test` (a whole test in one call, which
 local models handle far more reliably than long tool chains).

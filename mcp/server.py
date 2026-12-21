@@ -332,8 +332,10 @@ mcp = FastMCP(
         "the driving tools, then stop_capture and stop_phone - always stop both "
         "when you finish. Phones in 'wireguard' capture mode: iPhone tunnels must "
         "be switched on and off by the person; tell them when. Phones in 'ap' mode "
-        "need nothing switched. To navigate by looking at the screen, use "
-        "screenshot_marked then tap_element <number>. When analysing, read the 'notes' in analyse_run's "
+        "need nothing switched. On web pages in Chrome (Android), use web_page, web_links "
+        "and web_click: they read the page directly. To navigate apps by looking at the "
+        "screen, use screenshot_marked then tap_element <number>. Never describe a screen "
+        "you haven't actually been shown. When analysing, read the 'notes' in analyse_run's "
         "result: attribute third-party hosts using referred_by (leftover tabs and "
         "background apps are common), treat only client-side TLS failures as possible "
         "pinning, and don't call anything malicious without specific evidence. Say what "
@@ -785,13 +787,33 @@ def ios_scale(p: dict[str, Any]) -> float:
     return 3.0
 
 
+_display_ids: dict[str, str | None] = {}
+
+
+def main_display(p: dict[str, Any]) -> str | None:
+    """The phone's built-in display (HWC display 0), for phones with more than one display
+    (flip phones with a cover screen). None if there's only one or it can't be told."""
+    if p["serial"] not in _display_ids:
+        out = adb(p, "shell", "dumpsys", "SurfaceFlinger", "--display-id", check=False, timeout=15)
+        ids = re.findall(r"^Display (\d+) \(HWC display (\d+)\)", out, re.M)
+        primary = next((d for d, hwc in ids if hwc == "0"), ids[0][0] if ids else None)
+        _display_ids[p["serial"]] = primary if len(ids) > 1 else None
+    return _display_ids[p["serial"]]
+
+
 def capture_png(p: dict[str, Any]) -> bytes:
     if p["type"] == "android":
-        data = subprocess.run(["adb", "-s", p["serial"], "exec-out", "screencap", "-p"],
-                              capture_output=True, timeout=30).stdout
-        if not data.startswith(b"\x89PNG"):
-            raise LabError("screenshot failed - is the phone on and unlocked?")
-        return data
+        disp = main_display(p)
+        cmd = ["adb", "-s", p["serial"], "exec-out", "screencap"] + (["-d", disp] if disp else []) + ["-p"]
+        r = subprocess.run(cmd, capture_output=True, timeout=30)
+        data = r.stdout
+        # Phones with more than one display (e.g. flip phones with a cover screen) print a
+        # warning into the same stream before the image: skip to the PNG signature.
+        start = data.find(b"\x89PNG\r\n\x1a\n")
+        if start < 0:
+            msg = (data[:200] + r.stderr[:200]).decode(errors="replace").strip()
+            raise LabError(f"screenshot failed: {msg or 'no image returned'}")
+        return data[start:]
     if p.get("ap_ip") and wda_ready(p):
         return base64.b64decode(wda_http(p, "GET", "/screenshot", timeout=60))
     tmp = CAPTURES / f".shot-{p['name']}.png"
@@ -917,7 +939,9 @@ def screenshot(phone_name: str):
 @mcp.tool()
 def ui_tree(phone_name: str) -> list[dict[str, Any]]:
     """List the visible text, labels and buttons on screen with their tap coordinates (Android pixels,
-    iPhone points). Each has a number 'i' usable with tap_element."""
+    iPhone points). Each has a number 'i' usable with tap_element. Web pages in a browser often
+    show up as a single 'Web View' with no links inside: for those, look at a screenshot
+    (screenshot_marked, or tap with units='pixels') or open the URL with open_url."""
     return elements_cached(phone(phone_name))
 
 
@@ -1046,6 +1070,144 @@ def swipe(phone_name: str, direction: Literal["up", "down", "left", "right"]) ->
     return f"swiped {direction}"
 
 
+# ---------------------------------------------------------------- web pages (Chrome on Android)
+# Chrome exposes its DevTools connection over adb when USB debugging is on (the same one
+# desktop chrome://inspect uses). Reading the page from there works whatever it looks like on
+# screen, and doesn't need a model that can see images. No root needed.
+_cdp_ports: dict[str, int] = {}
+_JS_LINKS = r"""
+(() => {
+  const seen = new Set(); const out = [];
+  const els = Array.from(document.querySelectorAll('a[href]'));
+  for (const a of els) {
+    const href = a.href; if (!href || href.startsWith('javascript:')) continue;
+    const text = (a.innerText || a.getAttribute('aria-label') || a.title || '').replace(/\s+/g, ' ').trim();
+    const key = text + '|' + href; if (seen.has(key)) continue; seen.add(key);
+    const r = a.getBoundingClientRect();
+    const shown = r.width > 0 && r.height > 0 && getComputedStyle(a).visibility !== 'hidden';
+    a.setAttribute('data-lab-link', String(out.length));
+    out.push({i: out.length, text: text.slice(0, 120), href: href.slice(0, 300), shown});
+    if (out.length >= 200) break;
+  }
+  return JSON.stringify(out);
+})()
+"""
+_JS_PAGE = r"""
+JSON.stringify({title: document.title, url: location.href, ready: document.readyState,
+  text: (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, %d)})
+"""
+
+
+def cdp_port(p: dict[str, Any]) -> int:
+    if p["name"] not in _cdp_ports:
+        _cdp_ports[p["name"]] = 9300 + len(_cdp_ports)
+    port = _cdp_ports[p["name"]]
+    adb(p, "forward", f"tcp:{port}", "localabstract:chrome_devtools_remote", timeout=15)
+    return port
+
+
+def cdp_tab(p: dict[str, Any]) -> dict[str, Any]:
+    port = cdp_port(p)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10) as r:
+            tabs = json.loads(r.read())
+    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+        raise LabError("Chrome isn't reachable for page reading - open Chrome on the phone first "
+                       "(USB debugging must be on)") from None
+    pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+    if not pages:
+        raise LabError("no open Chrome tab found")
+    visible = [t for t in pages if not t.get("description") or '"visible":true' in t.get("description", "")]
+    return (visible or pages)[0]
+
+
+def cdp_eval(p: dict[str, Any], expression: str, timeout: float = 20) -> Any:
+    from websockets.sync.client import connect
+
+    tab = cdp_tab(p)
+    try:
+        with connect(tab["webSocketDebuggerUrl"], open_timeout=10, max_size=20_000_000) as ws:
+            ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                                "params": {"expression": expression, "returnByValue": True,
+                                           "awaitPromise": True}}))
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                msg = json.loads(ws.recv(timeout=max(0.1, deadline - time.time())))
+                if msg.get("id") == 1:
+                    res = msg.get("result", {})
+                    if res.get("exceptionDetails"):
+                        raise LabError(f"page script error: {str(res['exceptionDetails'].get('text'))[:200]}")
+                    return res.get("result", {}).get("value")
+    except LabError:
+        raise
+    except Exception as e:  # websocket/connection errors
+        raise LabError(f"couldn't talk to Chrome: {e}") from None
+    raise LabError("Chrome didn't answer in time")
+
+
+def android_only_web(p: dict[str, Any]) -> None:
+    if p["type"] != "android":
+        raise LabError("web_ tools need Chrome on Android. On iPhone use ui_tree/tap_text "
+                       "(Safari exposes its page content there) or screenshot_marked.")
+
+
+@mcp.tool()
+def web_page(phone_name: str, max_chars: int = 4000) -> dict[str, Any]:
+    """Read the page open in Chrome on an Android phone: title, URL, load state and visible text.
+    Works without seeing the screen, whatever the page looks like."""
+    p = phone(phone_name)
+    android_only_web(p)
+    v = cdp_eval(p, _JS_PAGE % max(500, min(int(max_chars), 20000)))
+    return json.loads(v) if isinstance(v, str) else {"result": v}
+
+
+@mcp.tool()
+def web_links(phone_name: str, filter_text: str = "") -> list[dict[str, Any]]:
+    """List the links on the page open in Chrome (Android), numbered, with their text and URL
+    ('shown' = laid out on the page). Then open one with web_click. Optionally filter by text/URL."""
+    p = phone(phone_name)
+    android_only_web(p)
+    links = json.loads(cdp_eval(p, _JS_LINKS) or "[]")
+    if filter_text:
+        f = filter_text.lower()
+        links = [x for x in links if f in x["text"].lower() or f in x["href"].lower()]
+    return links
+
+
+@mcp.tool()
+def web_click(phone_name: str, number: int | None = None, text: str = "") -> str:
+    """Click a link on the page open in Chrome (Android): by its number from web_links, or the
+    first link whose text contains `text`. Waits for the next page to load."""
+    p = phone(phone_name)
+    android_only_web(p)
+    if number is None and not text:
+        raise LabError("give a link number (from web_links) or some of its text")
+    if number is None:
+        links = json.loads(cdp_eval(p, _JS_LINKS) or "[]")
+        want = text.lower()
+        match = next((x for x in links if want in x["text"].lower() and x["shown"]), None) \
+            or next((x for x in links if want in x["text"].lower()), None)
+        if not match:
+            raise LabError(f"no link with text '{text}' - check web_links")
+        number = match["i"]
+    before = (json.loads(cdp_eval(p, _JS_PAGE % 500)) or {}).get("url")
+    js = (f"(() => {{ const a = document.querySelector('[data-lab-link=\"{int(number)}\"]');"
+          f" if (!a) return 'missing'; a.scrollIntoView({{block: 'center'}}); a.click();"
+          f" return a.href; }})()")
+    href = cdp_eval(p, js)
+    if href == "missing":
+        raise LabError(f"link {number} isn't on the page any more - call web_links again")
+    for _ in range(30):
+        time.sleep(1)
+        try:
+            pg = json.loads(cdp_eval(p, _JS_PAGE % 500)) or {}
+        except LabError:
+            continue  # page is changing
+        if pg.get("url") != before and pg.get("ready") in ("interactive", "complete"):
+            return f"opened {pg.get('url')} - '{pg.get('title', '')}'"
+    return f"clicked link {number} ({href}); the page didn't change within 30 s (it may have opened in place or be slow)"
+
+
 @mcp.tool()
 def wait(seconds: float) -> str:
     """Wait (up to 120 seconds), e.g. to let a page load or traffic settle."""
@@ -1097,7 +1259,7 @@ def write_summary(run: str, markdown: str) -> str:
 
 class Step(BaseModel):
     action: Literal["open_url", "launch_app", "wait", "tap", "tap_text", "type_text",
-                    "press_key", "swipe", "screenshot", "dismiss_dialogs"]
+                    "press_key", "swipe", "screenshot", "dismiss_dialogs", "web_click"]
     optional: bool = False
     url: str | None = None
     app_id: str | None = None
@@ -1134,7 +1296,8 @@ def run_traffic_test(
     keep it out of the capture for a cleaner baseline.
 
     Step actions: open_url(url), launch_app(app_id), wait(seconds), tap(x,y), tap_text(text),
-    type_text(text), press_key(key), swipe(direction), screenshot, dismiss_dialogs.
+    type_text(text), press_key(key), swipe(direction), screenshot, dismiss_dialogs,
+    web_click(text) (Android Chrome: click the first link whose text contains text).
     Set optional=true on a step that may not apply (e.g. a button that might not appear);
     if it fails it's logged as skipped, not as an error.
     Works on Android and iPhone. On an iPhone, steps that tap or type use WebDriverAgent
@@ -1199,6 +1362,8 @@ def run_traffic_test(
                     r = swipe(phone_name, s.direction or "up")  # type: ignore[arg-type]
                 elif s.action == "dismiss_dialogs":
                     r = dismiss_dialogs(phone_name)
+                elif s.action == "web_click":
+                    r = web_click(phone_name, text=s.text or "")
                 else:
                     r = screenshot(phone_name)[0]
                 log.append({"step": i, "time": t, "action": s.action, "result": r})

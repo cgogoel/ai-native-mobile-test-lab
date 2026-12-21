@@ -69,3 +69,19 @@ time") and update its `dhcp-host` line in `/etc/lab/ap-hosts.conf`.
 **`capturectl` says lab-ap-ctl isn't available.** As the lab user, run
 `sudo -n /usr/local/sbin/lab-ap-ctl status; echo $?`. A password prompt means
 the sudoers entry is missing (rerun setup-wifi-ap.sh); exit 0 means it's fine.
+
+**Screenshots fail or come out unreadable on a phone with two screens** (flip
+phones with a cover screen). Android's `screencap` prints a "Multiple displays
+were found" warning into the image stream. lab-mcp captures the built-in display
+(`HWC display 0`) explicitly. By hand: `adb shell dumpsys SurfaceFlinger
+--display-id`, then `adb exec-out screencap -d <id> -p > shot.png`. Keep flip
+phones open during tests.
+
+**`ui_tree` shows a browser page as a single "Web View".** Chrome doesn't expose
+page content there. Use `web_page`, `web_links` and `web_click`, which read
+the page through Chrome's DevTools connection over adb (USB debugging on, no
+root needed).
+
+**A local model describes screens it hasn't seen.** Check it can actually see
+images (paste a photo into a chat and ask), and use a vision model for
+screenshot-based navigation. For web pages, the `web_` tools need no vision.
