@@ -113,7 +113,8 @@ Back on the box (iPhone plugged in there, on the lab Wi-Fi):
    ```
 
 lab-mcp starts WDA by itself when a tool needs it. On iPhone, `ui_tree`,
-`tap` and `swipe` use points (not screenshot pixels).
+`tap` and `swipe` use points (not screenshot pixels). `reset_safari` clears
+Safari's history, website data and tabs through Settings before a baseline.
 
 **Signing expires** after 7 days with a free Apple ID (1 year with a paid
 developer account). When WDA stops launching, plug the iPhone into the Mac

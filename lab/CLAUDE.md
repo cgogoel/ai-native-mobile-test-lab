@@ -86,7 +86,10 @@ iPhone (`pymobiledevice3 ... --udid <UDID>` for lockdown services,
   expired: tell the owner (it's re-signed from the Mac), and ask them to tap
   for you meanwhile.
 - iOS can't clear an app's data without reinstalling it; `reset_app` is
-  Android only.
+  Android only. For Safari, `reset_safari` (or `run_traffic_test` with
+  `app_id: com.apple.mobilesafari, reset_app_first: true`) clears its history,
+  website data and tabs through Settings. Do it before Safari baselines:
+  leftover tabs reload and pollute the capture.
 - If developer commands fail, mount the developer disk image:
   `pymobiledevice3 mounter auto-mount --udid <UDID>`
 
@@ -105,6 +108,21 @@ iPhone (`pymobiledevice3 ... --udid <UDID>` for lockdown services,
   certificates (or doesn't trust the CA on a stock phone). QUIC/HTTP3
   connections the proxy can't read also show up here; don't call those pinning.
 - `steps.json`: what `run_traffic_test` did and when.
+
+## Drawing conclusions
+
+- Attribute third-party hosts with `referred_by` from `analyse_run` (or the
+  HAR's Referer headers). Hosts referred by a page you didn't open usually
+  come from a leftover tab or a background app, not the app under test.
+- Only **client-side** TLS failures (the phone refused mitmproxy's
+  certificate) suggest pinning. **Server-side** failures mean mitmproxy
+  couldn't verify the website's certificate and say nothing about the phone.
+  QUIC and TLS-version errors aren't pinning.
+- Don't call traffic malicious or a compromise without specific evidence.
+  Ad-tech and odd sharded domains are normal on ad-funded sites.
+- Check that each step actually did what it was meant to (a skipped tap can
+  mean the next typing went nowhere): use `steps.json` and the screenshots.
+- Say what you didn't verify.
 
 ## summary.md format
 

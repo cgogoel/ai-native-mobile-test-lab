@@ -218,42 +218,96 @@ def ui_elements(p: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- analysis
+ANALYSIS_NOTES = [
+    "referred_by lists the pages (by host) whose content caused requests to a host. "
+    "Attribute third-party traffic to the page that referred it, not to whatever was "
+    "being tested at the time; a host referred by a page you didn't open usually means a "
+    "tab or app that was already open.",
+    "tls_failures.client: the phone refused mitmproxy's certificate (certificate pinning, "
+    "or the CA isn't trusted by that app). tls_failures.server: mitmproxy couldn't verify "
+    "the website's own certificate on the way out - this says nothing about the phone and "
+    "is not pinning. QUIC/HTTP3 or TLS-version errors are not pinning either.",
+    "Don't call traffic malicious or a compromise without specific evidence. Ad-tech, "
+    "analytics and odd-looking sharded domains are common on ad-funded sites.",
+]
+
+
+def _header(entry: dict[str, Any], name: str) -> str:
+    for h in entry.get("request", {}).get("headers", []):
+        if h.get("name", "").lower() == name:
+            return h.get("value", "")
+    return ""
+
+
 def analyse(d: Path, top: int = 40) -> dict[str, Any]:
-    res: dict[str, Any] = {"run": d.name, "folder": str(d)}
+    res: dict[str, Any] = {"run": d.name, "folder": str(d), "notes": ANALYSIS_NOTES}
     meta = d / "meta.json"
     if meta.exists():
         res["meta"] = json.loads(meta.read_text())
+    steps = d / "steps.json"
+    if steps.exists():
+        try:
+            res["steps"] = [{k: v for k, v in s.items() if k in ("time", "action", "result", "error", "skipped")}
+                            for s in json.loads(steps.read_text())]
+        except (json.JSONDecodeError, AttributeError):
+            pass
 
     har = d / "traffic.har"
     if har.exists():
         entries = json.loads(har.read_text()).get("log", {}).get("entries", [])
         hosts: Counter[str] = Counter()
+        refs: dict[str, Counter[str]] = {}
+        first_seen: dict[str, str] = {}
         plain: list[str] = []
         for e in entries:
             url = e.get("request", {}).get("url", "")
             u = urlsplit(url)
-            hosts[u.hostname or "?"] += 1
+            host = u.hostname or "?"
+            hosts[host] += 1
+            first_seen.setdefault(host, str(e.get("startedDateTime", ""))[11:19])
+            ref = _header(e, "referer") or _header(e, "origin")
+            rh = urlsplit(ref).hostname if ref else None
+            if rh and rh != host:
+                refs.setdefault(host, Counter())[rh] += 1
             if u.scheme == "http":
-                plain.append(f"{u.hostname}{u.path}"[:120])
-        app_hosts = {h: c for h, c in hosts.items() if not BACKGROUND_HOSTS.search(h)}
-        bg_hosts = {h: c for h, c in hosts.items() if BACKGROUND_HOSTS.search(h)}
+                plain.append(f"{host}{u.path}"[:120])
+
+        def row(h: str, c: int) -> dict[str, Any]:
+            return {"host": h, "requests": c, "first_seen": first_seen.get(h, ""),
+                    "referred_by": [r for r, _ in refs.get(h, Counter()).most_common(3)]}
+
+        app_hosts = [(h, c) for h, c in hosts.most_common() if not BACKGROUND_HOSTS.search(h)]
+        bg_hosts = [(h, c) for h, c in hosts.most_common() if BACKGROUND_HOSTS.search(h)]
         res["requests"] = len(entries)
         res["hosts_total"] = len(hosts)
-        res["hosts"] = Counter(app_hosts).most_common(top)
-        res["background_hosts"] = Counter(bg_hosts).most_common(15)
+        res["hosts"] = [row(h, c) for h, c in app_hosts[:top]]
+        res["background_hosts"] = [row(h, c) for h, c in bg_hosts[:15]]
+        # Pages that referred the most other hosts: usually the pages that were open
+        top_ref: Counter[str] = Counter()
+        for rc in refs.values():
+            for r in rc:
+                top_ref[r] += 1
+        res["top_referring_pages"] = [{"page_host": r, "hosts_referred": n} for r, n in top_ref.most_common(10)]
         res["plain_http"] = {"count": len(plain), "examples": sorted(set(plain))[:10]}
 
     log = d / "mitmdump.log"
     if log.exists():
-        fails: Counter[str] = Counter()
-        pat = re.compile(r"Client TLS handshake failed.*?for ([A-Za-z0-9.-]+)|"
-                         r"(?:server|client) ([A-Za-z0-9.-]+):\d+.*TLS handshake failed", re.I)
+        client: Counter[str] = Counter()
+        server: Counter[str] = Counter()
+        host_pat = re.compile(r"\bfor ([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)|\(([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d+\)")
         for line in log.read_text(errors="replace").splitlines():
-            if "handshake failed" in line.lower():
-                m = pat.search(line)
-                host = next((g for g in (m.groups() if m else ()) if g), None)
-                fails[host or "unknown"] += 1
-        res["tls_failures"] = fails.most_common(20)
+            low = line.lower()
+            if "handshake failed" not in low:
+                continue
+            m = host_pat.search(line)
+            host = next((g for g in (m.groups() if m else ()) if g), None)
+            reason = line.split("handshake failed", 1)[-1].strip(" .:")[:90]
+            key = host or reason or "unknown"
+            if "server tls handshake failed" in low or "server " in low.split("handshake failed")[0][-30:]:
+                server[key] += 1
+            else:
+                client[key] += 1
+        res["tls_failures"] = {"client": client.most_common(20), "server": server.most_common(20)}
 
     pcap = d / "device.pcap"
     if pcap.exists() and pcap.stat().st_size > 24:
@@ -277,7 +331,11 @@ mcp = FastMCP(
         "the driving tools, then stop_capture and stop_phone - always stop both "
         "when you finish. Phones in 'wireguard' capture mode: iPhone tunnels must "
         "be switched on and off by the person; tell them when. Phones in 'ap' mode "
-        "need nothing switched. Never put tokens or personal data from "
+        "need nothing switched. When analysing, read the 'notes' in analyse_run's "
+        "result: attribute third-party hosts using referred_by (leftover tabs and "
+        "background apps are common), treat only client-side TLS failures as possible "
+        "pinning, and don't call anything malicious without specific evidence. Say what "
+        "you didn't verify. Never put tokens or personal data from "
         "captures in replies: describe them instead."
     ),
 )
@@ -543,6 +601,64 @@ def tap_at(p: dict[str, Any], x: int, y: int) -> None:
         ios_tap(p, x, y)
 
 
+def ios_find_tap(p: dict[str, Any], labels: list[str], swipes: int = 0, buttons_only: bool = False) -> str | None:
+    """Tap the first element whose text/label equals one of labels (case-insensitive),
+    scrolling down up to `swipes` times to find it. Returns the label tapped, or None."""
+    want = [w.lower() for w in labels]
+    sid = wda_session(p)
+    for attempt in range(swipes + 1):
+        for e in ios_elements(p):
+            if buttons_only and e["type"] not in ("Button", "Cell"):
+                continue
+            for cand in (e["text"], e["desc"]):
+                if cand and cand.lower().replace("\u2019", "'") in want:
+                    ios_tap(p, e["x"], e["y"])
+                    time.sleep(1.5)
+                    return cand
+        if attempt < swipes:
+            r = wda_http(p, "GET", f"/session/{sid}/window/size") or {}
+            w, h = int(r.get("width", 375)), int(r.get("height", 667))
+            wda_http(p, "POST", f"/session/{sid}/wda/dragfromtoforduration",
+                     {"fromX": w // 2, "fromY": int(h * 0.75), "toX": w // 2, "toY": int(h * 0.3), "duration": 0.3})
+            time.sleep(1)
+    return None
+
+
+@mcp.tool()
+def reset_safari(phone_name: str) -> str:
+    """iPhone: clear Safari's history, website data and open tabs (Settings > Apps > Safari >
+    Clear History and Website Data), so a test starts from a clean browser."""
+    p = phone(phone_name, "ios")
+    sid = wda_session(p)
+    done: list[str] = []
+    for bundle in ("com.apple.mobilesafari", "com.apple.Preferences"):
+        try:
+            wda_http(p, "POST", f"/session/{sid}/wda/apps/terminate", {"bundleId": bundle})
+        except LabError:
+            pass
+    wda_http(p, "POST", f"/session/{sid}/wda/apps/launch", {"bundleId": "com.apple.Preferences"})
+    time.sleep(2)
+    # iOS 18+: Settings > Apps > Safari. Earlier: Settings > Safari.
+    if ios_find_tap(p, ["Apps"], swipes=6, buttons_only=True):
+        done.append("Apps")
+    if not ios_find_tap(p, ["Safari"], swipes=10, buttons_only=True):
+        raise LabError(f"couldn't find Safari in Settings (got as far as: {' > '.join(done) or 'Settings'})")
+    done.append("Safari")
+    if not ios_find_tap(p, ["Clear History and Website Data"], swipes=8, buttons_only=True):
+        raise LabError("couldn't find 'Clear History and Website Data' in Safari settings")
+    done.append("Clear History and Website Data")
+    time.sleep(1)
+    # Confirmation: iOS 17+ shows a sheet with a "Clear History" button (closing tabs is on
+    # by default); older versions ask "Clear History and Data".
+    confirm = ios_find_tap(p, ["Clear History", "Clear History and Data", "Clear"], buttons_only=True)
+    if not confirm:
+        raise LabError("the confirmation button didn't appear - check a screenshot")
+    done.append(confirm)
+    time.sleep(2)
+    wda_http(p, "POST", "/wda/homescreen")
+    return "Safari reset: " + " > ".join(done)
+
+
 @mcp.tool()
 def start_wda(phone_name: str) -> str:
     """Start WebDriverAgent on an iPhone (needed for taps, typing and ui_tree; started automatically when used)."""
@@ -748,7 +864,9 @@ def list_runs(limit: int = 15) -> list[dict[str, Any]]:
 
 @mcp.tool()
 def analyse_run(run: str) -> dict[str, Any]:
-    """Analyse a run: hosts contacted (app vs background), plain-HTTP requests, TLS failures (possible pinning), DNS lookups."""
+    """Analyse a run: hosts contacted with the pages that referred them, background hosts, plain-HTTP
+    requests, TLS failures split into client-side (possible pinning) and server-side (not about the
+    phone), DNS lookups, and the steps that ran. Read the 'notes' field before drawing conclusions."""
     return analyse(run_dir(run))
 
 
@@ -799,6 +917,9 @@ def run_traffic_test(
     the capture, run the steps in order, let traffic settle, stop the capture and the phone,
     and return the analysis. Capture and phone are always stopped, even if a step fails.
 
+    iPhone: reset_app_first works for Safari (com.apple.mobilesafari) only, by clearing its
+    history, website data and tabs in Settings; other iOS apps can't be reset.
+
     With reset_app_first, the app is cleared, launched and its first-run screens
     (welcome, consent, sign-in prompts) tapped through without signing in, so the steps
     begin from a usable app. By default (capture_first_run=true) this happens inside the
@@ -833,6 +954,10 @@ def run_traffic_test(
                 reset_app(phone_name, app_id)
                 if not capture_first_run:
                     first_run("before capture")
+        elif reset_app_first and app_id == "com.apple.mobilesafari" and not capture_first_run:
+            log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
+                        "action": "reset Safari (before capture)", "result": reset_safari(phone_name)})
+            reset_app_first = False  # done; don't repeat inside the capture
         start_capture(phone_name, label, app_id)
         started_capture = True
         folder = str(active_run(phone_name)) if active_run(phone_name) else None
@@ -840,8 +965,12 @@ def run_traffic_test(
         if p["type"] == "android" and reset_app_first and app_id and capture_first_run:
             first_run("recorded")
         elif p["type"] == "ios" and reset_app_first:
-            log.append({"step": "setup", "action": "reset app",
-                        "result": "skipped: iOS can't clear an app's data without reinstalling it"})
+            if app_id == "com.apple.mobilesafari":
+                log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
+                            "action": "reset Safari (recorded)", "result": reset_safari(phone_name)})
+            else:
+                log.append({"step": "setup", "action": "reset app",
+                            "result": "skipped: iOS can't clear an app's data without reinstalling it"})
         for i, s in enumerate(steps):
             t = datetime.now().isoformat(timespec="seconds")
             try:

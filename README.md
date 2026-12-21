@@ -90,7 +90,8 @@ walk through each step.
 `stop_capture`, `capture_status`, `launch_app`, `stop_app`, `reset_app`,
 `list_apps`, `open_url`, `screenshot` (returned as an image),
 `ui_tree`, `tap`, `tap_text`, `type_text`, `press_key`, `swipe`,
-`dismiss_dialogs` (declines permission prompts), `start_wda`, `wait`, `list_runs`, `analyse_run`, `read_run_file`,
+`dismiss_dialogs` (declines permission prompts), `start_wda`, `reset_safari`, `wait`, `list_runs`, `analyse_run` (hosts with the pages that referred them; client- vs
+server-side TLS failures), `read_run_file`,
 `write_summary`, and `run_traffic_test` (a whole test in one call, which
 local models handle far more reliably than long tool chains).
 
@@ -120,7 +121,8 @@ local models handle far more reliably than long tool chains).
 - **iPhone:** taps and typing need WebDriverAgent, built and signed once on a
   Mac (re-signed every 7 days with a free Apple ID, yearly with a paid one)
   and the phone in access-point mode. Without it the agent asks you to tap.
-  iOS can't clear an app's data without reinstalling it. On a stock iPhone,
+  iOS can't clear an app's data without reinstalling it (Safari can be reset
+  through Settings with `reset_safari`). On a stock iPhone,
   apps that pin certificates stay encrypted.
 - **Stock Android:** most apps ignore user-installed CAs, so their HTTPS
   stays encrypted (the PCAP is still complete in access-point mode). Root one
