@@ -79,8 +79,14 @@ iPhone (`pymobiledevice3 ... --udid <UDID>` for lockdown services,
 - Processes: `pymobiledevice3 developer dvt proclist --tunnel <UDID>`
 - Screenshot: `pymobiledevice3 developer dvt screenshot <out.png> --tunnel <UDID>`
 - Logs: `pymobiledevice3 syslog live --udid <UDID>` (use `timeout`)
-- No taps or typing: UI automation isn't set up. When a test needs the UI,
-  tell the owner exactly what to tap and wait.
+- Taps, typing, swipes and `ui_tree` go through the lab tools (WebDriverAgent,
+  started automatically; needs the iPhone in access-point mode). Coordinates
+  are points from `ui_tree`, not screenshot pixels. There's no Back key: tap
+  the app's Back button. If WebDriverAgent won't start, its signing may have
+  expired: tell the owner (it's re-signed from the Mac), and ask them to tap
+  for you meanwhile.
+- iOS can't clear an app's data without reinstalling it; `reset_app` is
+  Android only.
 - If developer commands fail, mount the developer disk image:
   `pymobiledevice3 mounter auto-mount --udid <UDID>`
 

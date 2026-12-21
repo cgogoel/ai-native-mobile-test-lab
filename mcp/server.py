@@ -15,6 +15,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -23,6 +24,8 @@ import shlex
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime
@@ -116,6 +119,7 @@ def phones() -> dict[str, dict[str, Any]]:
                          "capture_mode": "ap" if ap else "wireguard",
                          "ap_ip": r[3][3:] if ap else None,
                          "wg_port": None if ap else int(r[3]) if r[3].isdigit() else None,
+                         "wda_bundle": r[4] if r[1] == "ios" and len(r) >= 5 and r[4] != "-" else None,
                          "power": "manual" if r[1] == "ios" else "none"}
     for r in conf_rows(DEVICES_CONF):
         if len(r) >= 2:
@@ -405,11 +409,169 @@ def list_apps(phone_name: str, filter_text: str = "") -> list[str]:
     return ids
 
 
+# ---------------------------------------------------------------- iOS (WebDriverAgent)
+# WDA runs on the iPhone (built and signed once on a Mac). The box starts it with
+# pymobiledevice3 and talks to it over the lab Wi-Fi at http://<ap_ip>:8100.
+# iOS coordinates are points, not screenshot pixels: use ui_tree's x/y.
+_wda_sessions: dict[str, str] = {}
+_wda_procs: dict[str, subprocess.Popen] = {}
+
+
+def wda_base(p: dict[str, Any]) -> str:
+    if not p.get("ap_ip"):
+        raise LabError(f"{p['name']}: iPhone UI control needs the phone in access-point capture mode (ap:<ip> in capture.conf)")
+    return f"http://{p['ap_ip']}:8100"
+
+
+def wda_http(p: dict[str, Any], method: str, path: str, body: dict | None = None, timeout: float = 30) -> Any:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(wda_base(p) + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            out = json.loads(e.read() or b"{}")
+        except json.JSONDecodeError:
+            raise LabError(f"WebDriverAgent HTTP {e.code} on {path}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise LabError(f"WebDriverAgent not reachable on {p['name']}: {e}") from None
+    val = out.get("value") if isinstance(out, dict) else None
+    if isinstance(val, dict) and val.get("error"):
+        raise LabError(f"WebDriverAgent: {val.get('error')}: {str(val.get('message', ''))[:200]}")
+    return val
+
+
+def wda_ready(p: dict[str, Any]) -> bool:
+    try:
+        v = wda_http(p, "GET", "/status", timeout=3)
+        return bool(isinstance(v, dict) and v.get("ready", True))
+    except LabError:
+        return False
+
+
+def wda_ensure(p: dict[str, Any]) -> None:
+    """Start WebDriverAgent on the iPhone if it isn't answering."""
+    if wda_ready(p):
+        return
+    bundle = p.get("wda_bundle")
+    if not bundle:
+        raise LabError(f"{p['name']}: set the WebDriverAgent bundle id (…xctrunner) in capture.conf column 5")
+    old = _wda_procs.get(p["name"])
+    if old and old.poll() is None:
+        old.terminate()
+    logf = open(CAPTURES / f".wda-{p['name']}.log", "w")  # noqa: SIM115 - kept open for the child
+    _wda_procs[p["name"]] = subprocess.Popen(
+        ["pymobiledevice3", "developer", "dvt", "xcuitest", bundle, "--tunnel", p["serial"]],
+        stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(40):
+        time.sleep(1)
+        if wda_ready(p):
+            _wda_sessions.pop(p["name"], None)
+            return
+    raise LabError(f"WebDriverAgent didn't start on {p['name']} - is the iPhone unlocked and on the lab Wi-Fi? "
+                   f"(log: captures/.wda-{p['name']}.log)")
+
+
+def wda_session(p: dict[str, Any]) -> str:
+    wda_ensure(p)
+    sid = _wda_sessions.get(p["name"])
+    if sid:
+        try:
+            wda_http(p, "GET", f"/session/{sid}")
+            return sid
+        except LabError:
+            pass
+    req = urllib.request.Request(wda_base(p) + "/session", method="POST",
+                                 data=json.dumps({"capabilities": {}}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            out = json.loads(r.read())
+    except (urllib.error.URLError, OSError) as e:
+        raise LabError(f"couldn't open a WebDriverAgent session: {e}") from None
+    sid = out.get("sessionId") or (out.get("value") or {}).get("sessionId")
+    if not sid:
+        raise LabError("WebDriverAgent didn't return a session id")
+    _wda_sessions[p["name"]] = sid
+    return sid
+
+
+_IOS_TEXT_TYPES = ("Button", "StaticText", "Link", "Cell", "TextField", "SecureTextField",
+                   "SearchField", "Switch", "Image", "Icon", "Tab", "MenuItem", "Alert", "TextView")
+
+
+def ios_elements(p: dict[str, Any]) -> list[dict[str, Any]]:
+    wda_ensure(p)
+    tree = wda_http(p, "GET", "/source?format=json", timeout=60)
+    els: list[dict[str, Any]] = []
+
+    def walk(n: dict[str, Any]) -> None:
+        t = str(n.get("type", "")).replace("XCUIElementType", "")
+        label = (n.get("label") or "").strip()
+        name = (n.get("name") or "").strip()
+        value = n.get("value")
+        value = value.strip() if isinstance(value, str) else ""
+        r = n.get("rect") or {}
+        visible = n.get("isVisible", "1") in ("1", True, 1) or n.get("isVisible") is None
+        if (label or name or value) and t in _IOS_TEXT_TYPES and visible and r.get("width", 0) > 0 and r.get("height", 0) > 0:
+            els.append({"i": len(els), "type": t, "text": label or value, "desc": name if name != label else "",
+                        "clickable": t in ("Button", "Link", "Cell", "Switch", "Tab", "TextField", "SearchField", "Icon"),
+                        "x": int(r["x"] + r["width"] / 2), "y": int(r["y"] + r["height"] / 2)})
+        for c in n.get("children") or []:
+            walk(c)
+
+    if isinstance(tree, dict):
+        walk(tree)
+    return els
+
+
+def ios_tap(p: dict[str, Any], x: int, y: int) -> None:
+    sid = wda_session(p)
+    wda_http(p, "POST", f"/session/{sid}/wda/tap", {"x": int(x), "y": int(y)})
+
+
+def elements(p: dict[str, Any]) -> list[dict[str, Any]]:
+    return ui_elements(p) if p["type"] == "android" else ios_elements(p)
+
+
+def tap_at(p: dict[str, Any], x: int, y: int) -> None:
+    if p["type"] == "android":
+        adb(p, "shell", "input", "tap", str(int(x)), str(int(y)))
+    else:
+        ios_tap(p, x, y)
+
+
+@mcp.tool()
+def start_wda(phone_name: str) -> str:
+    """Start WebDriverAgent on an iPhone (needed for taps, typing and ui_tree; started automatically when used)."""
+    p = phone(phone_name, "ios")
+    wda_ensure(p)
+    return f"WebDriverAgent ready on {phone_name}"
+
+
 @mcp.tool()
 def open_url(phone_name: str, url: str) -> str:
-    """Open a web URL on an Android phone in its default browser."""
-    p = phone(phone_name, "android")
-    adb(p, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shlex.quote(check_url(url)))
+    """Open a web URL (Android: default browser; iPhone: Safari)."""
+    p = phone(phone_name)
+    check_url(url)
+    if p["type"] == "android":
+        adb(p, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shlex.quote(url))
+    else:
+        sid = wda_session(p)
+        try:
+            wda_http(p, "POST", f"/session/{sid}/url", {"url": url})
+        except LabError:
+            # Fallback: open Safari and type the address
+            wda_http(p, "POST", f"/session/{sid}/wda/apps/launch", {"bundleId": "com.apple.mobilesafari"})
+            time.sleep(2)
+            for e in ios_elements(p):
+                if e["type"] in ("TextField", "Button") and "address" in (e["text"] + e["desc"]).lower():
+                    ios_tap(p, e["x"], e["y"])
+                    break
+            time.sleep(1)
+            wda_http(p, "POST", f"/session/{sid}/wda/keys", {"value": list(url + "\n")})
     return f"opened {url}"
 
 
@@ -427,45 +589,48 @@ def screenshot(phone_name: str):
         if not data.startswith(b"\x89PNG"):
             raise LabError("screenshot failed - is the phone on and unlocked?")
         out.write_bytes(data)
+    elif p.get("ap_ip") and wda_ready(p):
+        out.write_bytes(base64.b64decode(wda_http(p, "GET", "/screenshot", timeout=60)))
     else:
         run(["pymobiledevice3", "developer", "dvt", "screenshot", str(out), "--tunnel", p["serial"]], timeout=60)
-    return [f"saved {out}", Image(path=out)]
+    note = " (iPhone: tap using ui_tree's x/y, which are in points, not these pixels)" if p["type"] == "ios" else ""
+    return [f"saved {out}{note}", Image(path=out)]
 
 
 @mcp.tool()
 def ui_tree(phone_name: str) -> list[dict[str, Any]]:
-    """List the visible text, labels and buttons on an Android screen with their tap coordinates."""
-    return ui_elements(phone(phone_name, "android"))
+    """List the visible text, labels and buttons on screen with their tap coordinates (Android pixels, iPhone points)."""
+    return elements(phone(phone_name))
 
 
 @mcp.tool()
 def tap(phone_name: str, x: int, y: int) -> str:
-    """Tap the Android screen at pixel coordinates (from ui_tree or a screenshot)."""
-    p = phone(phone_name, "android")
-    adb(p, "shell", "input", "tap", str(int(x)), str(int(y)))
+    """Tap the screen at coordinates from ui_tree (Android: pixels, also from a screenshot; iPhone: points)."""
+    tap_at(phone(phone_name), x, y)
     return f"tapped {x},{y}"
 
 
 @mcp.tool()
 def tap_text(phone_name: str, text: str, exact: bool = False) -> str:
-    """Tap the first on-screen element whose text or label contains the given text (Android)."""
-    p = phone(phone_name, "android")
+    """Tap the first on-screen element whose text or label contains the given text."""
+    p = phone(phone_name)
     want = text.strip().lower()
-    for e in ui_elements(p):
+    for e in elements(p):
         for cand in (e["text"], e["desc"]):
             c = cand.lower()
-            if (c == want) if exact else (want in c):
-                adb(p, "shell", "input", "tap", str(e["x"]), str(e["y"]))
+            if c and ((c == want) if exact else (want in c)):
+                tap_at(p, e["x"], e["y"])
                 return f"tapped '{cand}' at {e['x']},{e['y']}"
     raise LabError(f"no element with text '{text}' on screen - check ui_tree")
 
 
-# Buttons that move past welcome, consent and sign-in screens without signing in
-# or granting anything beyond what's needed to use the app.
+# Buttons that move past welcome, consent, permission and sign-in screens without
+# signing in or granting anything beyond what's needed to use the app. Refusing
+# options come before accepting ones, so permission prompts get declined.
 DISMISS_TEXTS = [
-    "accept & continue", "accept and continue", "use without an account",
-    "continue without an account", "no thanks", "no, thanks", "not now", "skip",
-    "maybe later", "got it", "dismiss", "close", "continue", "ok",
+    "use without an account", "continue without an account", "no thanks", "no, thanks",
+    "not now", "don't allow", "ask app not to track", "maybe later", "skip",
+    "accept & continue", "accept and continue", "got it", "dismiss", "close", "continue", "ok",
 ]
 
 
@@ -474,11 +639,11 @@ def dismiss(p: dict[str, Any], rounds: int = 5) -> list[str]:
     last: tuple[str, int, int] | None = None
     for _ in range(max(1, min(rounds, 10))):
         hit = None
-        els = ui_elements(p)
+        els = elements(p)
         for want in DISMISS_TEXTS:
             for e in els:
                 label = (e["text"] or e["desc"]).strip()
-                if label.lower() == want:
+                if label.lower().replace("\u2019", "'") == want:
                     hit = (label, e)
                     break
             if hit:
@@ -489,7 +654,7 @@ def dismiss(p: dict[str, Any], rounds: int = 5) -> list[str]:
         if tapped and key == last:
             break  # the same button is still there after tapping it: stop, don't loop
         last = key
-        adb(p, "shell", "input", "tap", str(hit[1]["x"]), str(hit[1]["y"]))
+        tap_at(p, hit[1]["x"], hit[1]["y"])
         tapped.append(hit[0])
         time.sleep(2)
     return tapped
@@ -497,41 +662,64 @@ def dismiss(p: dict[str, Any], rounds: int = 5) -> list[str]:
 
 @mcp.tool()
 def dismiss_dialogs(phone_name: str, rounds: int = 5) -> str:
-    """Tap through welcome, consent and sign-in prompts (e.g. 'Accept & continue', 'Use without an
-    account', 'No thanks') until none are left (Android). Never signs in."""
-    tapped = dismiss(phone(phone_name, "android"), rounds)
+    """Tap through welcome, consent, permission and sign-in prompts (e.g. 'Use without an account',
+    'No thanks', 'Don't Allow', 'Ask App Not to Track') until none are left. Never signs in, and
+    declines permission prompts."""
+    tapped = dismiss(phone(phone_name), rounds)
     return f"tapped: {', '.join(tapped)}" if tapped else "no dialogs found"
 
 
 @mcp.tool()
 def type_text(phone_name: str, text: str) -> str:
-    """Type text into the focused field on an Android phone."""
-    p = phone(phone_name, "android")
+    """Type text into the focused field."""
+    p = phone(phone_name)
     if len(text) > 500:
         raise LabError("text too long (max 500 characters)")
-    escaped = shlex.quote(text.replace(" ", "%s"))
-    adb(p, "shell", "input", "text", escaped)
+    if p["type"] == "android":
+        adb(p, "shell", "input", "text", shlex.quote(text.replace(" ", "%s")))
+    else:
+        sid = wda_session(p)
+        wda_http(p, "POST", f"/session/{sid}/wda/keys", {"value": list(text)})
     return f"typed {len(text)} characters"
 
 
 @mcp.tool()
 def press_key(phone_name: str, key: Literal["back", "home", "enter", "recents", "delete", "tab", "wakeup", "escape"]) -> str:
-    """Press a key on an Android phone."""
-    p = phone(phone_name, "android")
-    adb(p, "shell", "input", "keyevent", KEYS[key])
+    """Press a key (iPhone supports home, enter, delete and tab)."""
+    p = phone(phone_name)
+    if p["type"] == "android":
+        adb(p, "shell", "input", "keyevent", KEYS[key])
+    elif key == "home":
+        wda_ensure(p)
+        wda_http(p, "POST", "/wda/homescreen")
+    elif key in ("enter", "delete", "tab"):
+        sid = wda_session(p)
+        wda_http(p, "POST", f"/session/{sid}/wda/keys", {"value": [{"enter": "\n", "delete": "\b", "tab": "\t"}[key]]})
+    else:
+        raise LabError(f"'{key}' isn't available on iPhone (try home, or tap a Back button with tap_text)")
     return f"pressed {key}"
 
 
 @mcp.tool()
 def swipe(phone_name: str, direction: Literal["up", "down", "left", "right"]) -> str:
-    """Swipe the Android screen (up scrolls content down the page)."""
-    p = phone(phone_name, "android")
-    size = adb(p, "shell", "wm", "size")
-    m = re.search(r"(\d+)x(\d+)", size.split("Override size:")[-1])
-    w, h = (int(m.group(1)), int(m.group(2))) if m else (1080, 2340)
+    """Swipe the screen (up scrolls content down the page)."""
+    p = phone(phone_name)
+    if p["type"] == "android":
+        size = adb(p, "shell", "wm", "size")
+        m = re.search(r"(\d+)x(\d+)", size.split("Override size:")[-1])
+        w, h = (int(m.group(1)), int(m.group(2))) if m else (1080, 2340)
+    else:
+        sid = wda_session(p)
+        r = wda_http(p, "GET", f"/session/{sid}/window/size") or {}
+        w, h = int(r.get("width", 375)), int(r.get("height", 667))
     cx, cy = w // 2, h // 2
     dx, dy = {"up": (0, -h // 3), "down": (0, h // 3), "left": (-w // 3, 0), "right": (w // 3, 0)}[direction]
-    adb(p, "shell", "input", "swipe", str(cx - dx // 2), str(cy - dy // 2), str(cx + dx // 2), str(cy + dy // 2), "300")
+    x1, y1, x2, y2 = cx - dx // 2, cy - dy // 2, cx + dx // 2, cy + dy // 2
+    if p["type"] == "android":
+        adb(p, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), "300")
+    else:
+        wda_http(p, "POST", f"/session/{sid}/wda/dragfromtoforduration",
+                 {"fromX": x1, "fromY": y1, "toX": x2, "toY": y2, "duration": 0.3})
     return f"swiped {direction}"
 
 
@@ -621,7 +809,8 @@ def run_traffic_test(
     type_text(text), press_key(key), swipe(direction), screenshot, dismiss_dialogs.
     Set optional=true on a step that may not apply (e.g. a button that might not appear);
     if it fails it's logged as skipped, not as an error.
-    Android steps only; on an iPhone, only launch_app, wait and screenshot work.
+    Works on Android and iPhone. On an iPhone, steps that tap or type use WebDriverAgent
+    (needs the phone in access-point mode); x/y for tap are points from ui_tree.
     """
     p = phone(phone_name)
     log: list[dict[str, Any]] = []
@@ -650,6 +839,9 @@ def run_traffic_test(
         time.sleep(2)
         if p["type"] == "android" and reset_app_first and app_id and capture_first_run:
             first_run("recorded")
+        elif p["type"] == "ios" and reset_app_first:
+            log.append({"step": "setup", "action": "reset app",
+                        "result": "skipped: iOS can't clear an app's data without reinstalling it"})
         for i, s in enumerate(steps):
             t = datetime.now().isoformat(timespec="seconds")
             try:

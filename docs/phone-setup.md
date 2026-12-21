@@ -74,9 +74,50 @@ arm64 tcpdump from tcpdump.org and pushes it to `/data/local/tmp/tcpdump`.
    (the root `ios-tunneld` service provides the tunnel on iOS 17+).
 5. Add it to `~/lab/capture.conf` (type `ios`).
 
-UI automation (taps) on iOS needs WebDriverAgent built and signed in Xcode;
-it isn't part of this setup. On a stock iPhone, apps that pin certificates
-stay encrypted.
+On a stock iPhone, apps that pin certificates stay encrypted.
+
+### iPhone taps and typing: WebDriverAgent
+
+Apple only allows UI automation through XCUITest. WebDriverAgent (WDA) is a
+test app that exposes it over HTTP. You build and sign it once on a Mac; the
+box then starts it and drives it over the lab Wi-Fi, so the iPhone needs to
+be in access-point capture mode.
+
+On the Mac (Xcode installed and signed in with your Apple ID, iPhone plugged
+into the Mac, Developer Mode on):
+
+1. `git clone https://github.com/appium/WebDriverAgent.git ~/WebDriverAgent`
+   and open `WebDriverAgent.xcodeproj`.
+2. For the **WebDriverAgentLib** and **WebDriverAgentRunner** targets, in
+   Signing & Capabilities: Automatically manage signing, Team = your Apple ID.
+   Give WebDriverAgentRunner a unique bundle id, e.g.
+   `com.you.WebDriverAgentRunner`.
+3. Build and install:
+   ```bash
+   cd ~/WebDriverAgent
+   xcodebuild -project WebDriverAgent.xcodeproj -scheme WebDriverAgentRunner \
+     -destination 'platform=iOS,id=<UDID>' -allowProvisioningUpdates test
+   ```
+   The first run fails until you trust the developer on the iPhone
+   (Settings → General → VPN & Device Management). Run it again; when it
+   prints `ServerURLHere->...`, press Ctrl+C.
+
+Back on the box (iPhone plugged in there, on the lab Wi-Fi):
+
+4. Put the runner's bundle id, with `.xctrunner` added, in the iPhone's 5th
+   column in `~/lab/capture.conf`, e.g. `com.you.WebDriverAgentRunner.xctrunner`.
+5. Check: lab-mcp's `start_wda` tool, or by hand as the lab user:
+   ```bash
+   pymobiledevice3 developer dvt xcuitest <bundle>.xctrunner --tunnel <UDID> &
+   curl -s http://10.77.0.13:8100/status | jq .value.ready
+   ```
+
+lab-mcp starts WDA by itself when a tool needs it. On iPhone, `ui_tree`,
+`tap` and `swipe` use points (not screenshot pixels).
+
+**Signing expires** after 7 days with a free Apple ID (1 year with a paid
+developer account). When WDA stops launching, plug the iPhone into the Mac
+and rerun step 3.
 
 ## Traffic capture
 

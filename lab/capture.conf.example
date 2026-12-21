@@ -6,11 +6,13 @@
 #                        ~/.mitmproxy/wg-<name>.conf, created on first use).
 #                        Access-point mode: ap:<fixed IP on the lab Wi-Fi>, e.g.
 #                        ap:10.77.0.11 (see docs/phone-setup.md)
-#   android-tunnel-name: the tunnel's name in the phone's WireGuard app, so
-#                        capturectl can switch it on and off; - for none/iOS
+#   5th column:          Android: the tunnel's name in the phone's WireGuard app,
+#                        so capturectl can switch it on and off (- for none).
+#                        iPhone: the WebDriverAgent runner bundle id, for taps
+#                        and typing (e.g. com.you.WebDriverAgentRunner.xctrunner)
 # Use the same names as in devices.conf.
 
 pixel    android  REPLACE_WITH_ANDROID_SERIAL  51820  REPLACE_WITH_TUNNEL_NAME
-iphone   ios      REPLACE_WITH_IPHONE_UDID     51822  -
+iphone   ios      REPLACE_WITH_IPHONE_UDID     ap:10.77.0.13  com.you.WebDriverAgentRunner.xctrunner
 # Access-point mode example:
 # razr   android  REPLACE_WITH_SERIAL          ap:10.77.0.11  -

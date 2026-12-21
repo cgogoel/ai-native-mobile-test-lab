@@ -7,7 +7,8 @@
 #   lab-ap-ctl start <phone-ip> <mitm-port> <path/to/device.pcap>
 #       redirect the phone's web traffic (TCP 80/443) to mitmproxy on <port>,
 #       block its QUIC (UDP 443) so apps fall back to TCP, and record all of
-#       its packets on the AP interface into <file> (owned by the lab user)
+#       its packets on the AP interface into <file> (owned by the lab user),
+#       leaving out WebDriverAgent control traffic (port 8100)
 #   lab-ap-ctl stop <phone-ip>
 #   lab-ap-ctl status
 
@@ -59,7 +60,7 @@ cmd_start() {
   nft add rule inet lab_ap capture ip saddr "$ip" tcp dport '{ 80, 443 }' redirect to ":$port" comment "\"$tag\""
   nft add rule inet lab_ap capture_filter ip saddr "$ip" udp dport 443 reject comment "\"$tag\""
   # tcpdump opens the file after dropping to the lab user, so it owns the file.
-  setsid -f bash -c 'echo $$ > "$0"; exec tcpdump -i "$1" -U -s 0 -w "$2" -Z "$3" host "$4"' \
+  setsid -f bash -c 'echo $$ > "$0"; exec tcpdump -i "$1" -U -s 0 -w "$2" -Z "$3" host "$4" and not port 8100' \
     "$RUN/$ip.pid" "$AP_IFACE" "$file" "$LAB_USER" "$ip" >"$RUN/$ip.log" 2>&1
   local _
   for _ in $(seq 1 30); do [[ -s $RUN/$ip.pid ]] && break; sleep 0.1; done
