@@ -54,26 +54,29 @@ Hardware: any small x86_64 or arm64 box (built on a Dell OptiPlex 3060 Micro,
    ```bash
    git clone https://github.com/cgogoel/ai-native-mobile-test-lab.git
    cd ai-native-mobile-test-lab
-   bash bootstrap.sh --tailscale --resize-disk
+   bash bootstrap.sh
+   lab-setup
    ```
-3. Follow the checklist it prints: sign in to Claude Code, then set up the
-   phones ([docs/phone-setup.md](docs/phone-setup.md)) and your Mac
-   ([docs/mac-setup.md](docs/mac-setup.md)).
+   `bootstrap.sh` asks which extras you want, then installs everything.
+   `lab-setup` walks you through what needs a person: signing in to Claude,
+   adding each phone, and checking that its HTTPS is decrypted.
+3. Set up your Mac ([docs/mac-setup.md](docs/mac-setup.md)).
 
-bootstrap.sh is safe to re-run. Options: `--lab-user NAME`, `--tailscale`,
+bootstrap.sh is safe to re-run. To skip its menu, pass options (or `--no-menu`): `--lab-user NAME`, `--tailscale`,
 `--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`, `--upgrade-tools`, `--wifi-ap`
 (isolated access point for the phones; needs a USB Wi-Fi adapter with AP
 mode, e.g. ALFA AWUS036ACM).
 
-Phone setup can't be fully automated: USB debugging and trust prompts,
-rooting (optional), WireGuard and the mitmproxy CA on each phone. The docs
-walk through each step.
+Rooting a phone (optional) and iPhone taps (WebDriverAgent) aren't in
+`lab-setup`; [docs/phone-setup.md](docs/phone-setup.md) covers both, and has the
+manual version of every phone step.
 
 ## What's in the box
 
 | Path | What it is |
 |---|---|
 | `bootstrap.sh` | One-command setup for a clean Ubuntu Server |
+| `scripts/lab-setup` | Guided setup for Claude, the access point and phones, in the terminal or driven by a program |
 | `mcp/server.py` | **lab-mcp**: the MCP server every agent uses (stdio or HTTP) |
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
 | `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
@@ -81,8 +84,8 @@ walk through each step.
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
 | `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
 | `system/` | udev rules, systemd units, AppArmor fix |
-| `client/` | Mac side: `phone-screen` (scrcpy over SSH), LM Studio MCP config |
-| `docs/` | Phone setup, Mac setup, troubleshooting |
+| `client/` | Mac side: `phone-screen` (scrcpy over SSH), `wda-resign` (renews WebDriverAgent's signing), LM Studio MCP config |
+| `docs/` | Phone setup, Mac setup, troubleshooting, and the protocol for driving `lab-setup` from an app |
 
 ### lab-mcp tools
 
@@ -148,7 +151,6 @@ you are.
 
 ## Roadmap
 
-- WebDriverAgent re-signing helper for the Mac
 - Mac companion app (manage the box and phones, start and watch tests)
 - `--json` output for phonectl/capturectl
 - Per-app traffic attribution on rooted Android

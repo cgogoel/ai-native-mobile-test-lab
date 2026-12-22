@@ -1,0 +1,1188 @@
+#!/usr/bin/env python3
+"""lab-setup - guided setup for the parts of the lab that can't be scripted.
+
+Run on the box as your admin user, after bootstrap.sh:
+
+  lab-setup                 menu showing what's done and what's left
+  lab-setup --status        print the status and exit (--json for programs)
+  lab-setup --add-phone     go straight to adding a phone
+  lab-setup --plain         plain prompts instead of dialog boxes
+  lab-setup --do ACTION     run one step: claude, access-point, add-android,
+                            add-iphone, certificate NAME, test NAME, remove NAME
+  lab-setup --do ... --json the same, driven by a program over stdin/stdout
+                            (docs/setup-protocol.md; this is what a GUI uses)
+
+It covers signing in to Claude, the Wi-Fi access point, adding phones (finding
+the serial, joining the lab Wi-Fi, fixed IP, config files), the mitmproxy
+certificate, and a short test that proves HTTPS is decrypted. Nothing is
+remembered separately: the status is read from the system each time, so you can
+quit at any point and carry on later.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+SHARE = Path("/usr/local/share/mobile-test-lab")
+AP_IFACE = "labap0"
+LEASES = "/var/lib/misc/dnsmasq.leases"
+AP_HOSTS = "/etc/lab/ap-hosts.conf"
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,15}$")
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+IP_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
+
+
+def lab_user() -> str:
+    try:
+        for line in Path("/etc/default/mobile-test-lab").read_text().splitlines():
+            if line.startswith("LAB_USER="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "claude"
+
+
+LAB = lab_user()
+LAB_HOME = f"/home/{LAB}"
+
+
+PROTOCOL = 1
+
+
+class Back(Exception):
+    """The person cancelled: go back to the menu."""
+
+
+# ------------------------------------------------------------------ commands
+def run(cmd: list[str], timeout: float = 60, stdin: str | None = None) -> subprocess.CompletedProcess:
+    try:
+        # Always give it its own stdin: adb shell would otherwise swallow the person's typing
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, input=stdin or "")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout:.0f}s")
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} not found")
+
+
+def root(*cmd: str, timeout: float = 60, stdin: str | None = None) -> subprocess.CompletedProcess:
+    return run(["sudo", *cmd], timeout, stdin)
+
+
+def lab(script: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    """Run a shell command as the lab user, from its home, with its own PATH."""
+    return run(["sudo", "-u", LAB, "-H", "bash", "-lc", f"cd ~ && {script}"], timeout)
+
+
+def adb(serial: str, *args: str, timeout: float = 30) -> str:
+    return lab("adb -s " + " ".join(shlex.quote(a) for a in (serial, *args)), timeout).stdout.strip()
+
+
+def last_line(p: subprocess.CompletedProcess) -> str:
+    lines = [x for x in (p.stderr + "\n" + p.stdout).splitlines() if x.strip()]
+    return lines[-1].strip() if lines else f"exit code {p.returncode}"
+
+
+def active(unit: str) -> bool:
+    return run(["systemctl", "is-active", unit]).stdout.strip() == "active"
+
+
+# ------------------------------------------------------------------ dialogs
+class UI:
+    def __init__(self, plain: bool):
+        self.plain = plain or not shutil.which("whiptail") or not sys.stdout.isatty()
+
+    # Output
+    def say(self, text: str) -> None:
+        print(text, flush=True)
+
+    def heading(self, text: str) -> None:
+        print(f"\n\033[1m== {text}\033[0m", flush=True)
+
+    def log(self, text: str) -> None:
+        print(text, flush=True)
+
+    def steps(self, title: str, items: list[str]) -> None:
+        print(f"\n{title}")
+        for i, x in enumerate(items, 1):
+            print(textwrap.fill(x, 78, initial_indent=f"  {i}. ", subsequent_indent="     "))
+        print(flush=True)
+
+    def qr(self, purpose: str, data: str, fallback: str) -> None:
+        sys.stdout.flush()
+        # Passed on stdin, so the passphrase or key doesn't show up in the process list
+        if not shutil.which("qrencode") or subprocess.run(["qrencode", "-t", "ansiutf8", "-m", "2"],
+                                                          input=data, text=True).returncode:
+            print(fallback, flush=True)
+
+    def waiting(self, what: str, skippable: bool) -> None:
+        print(f"Waiting: {what} (Ctrl+C to {'skip' if skippable else 'go back'})", flush=True)
+
+    def hint(self, text: str) -> None:
+        print("  " + text, flush=True)
+
+    def waited(self, ok: bool) -> None:
+        pass
+
+    def cancelled(self) -> bool:
+        return False
+
+    def terminal(self, script: str) -> None:
+        """Hand the terminal to a command run as the lab user. Ctrl+C reaches it, not us."""
+        old = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            subprocess.call(["sudo", "-u", LAB, "-H", "bash", "-lc", f"cd ~/lab && {script}"])
+        finally:
+            signal.signal(signal.SIGINT, old)
+
+    def authorize(self) -> bool:
+        return subprocess.call(["sudo", "-v"]) == 0
+
+    # Input
+    def _box(self, kind: list[str], text: str, extra: list[str], list_rows: int = 0) -> str:
+        cols, rows = shutil.get_terminal_size((80, 24))
+        w = min(78, max(50, cols - 4))
+        need = sum(max(1, len(textwrap.wrap(ln, w - 6))) for ln in text.splitlines() or [""])
+        h = min(rows - 1, need + 7 + (list_rows + 1 if list_rows else 0))
+        cmd = ["whiptail", "--title", "Mobile test lab setup", *kind, text, str(h), str(w), *extra]
+        # whiptail draws on stdout and answers on stderr
+        p = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            raise Back
+        return p.stderr.strip()
+
+    def _ask(self, prompt: str) -> str:
+        try:
+            return input(prompt).strip()
+        except EOFError:
+            raise Back from None
+
+    def message(self, text: str) -> None:
+        if self.plain:
+            print(f"\n{text}\n")
+            self._ask("Press Enter to continue ")
+        else:
+            try:
+                self._box(["--msgbox"], text, [])
+            except Back:
+                pass
+
+    def confirm(self, text: str, yes: str = "Yes", no: str = "No") -> bool:
+        if self.plain:
+            print(f"\n{text}")
+            return self._ask(f"{yes}? [y/N] ").lower().startswith("y")
+        try:
+            self._box(["--yes-button", yes, "--no-button", no, "--yesno"], text, [])
+            return True
+        except Back:
+            return False
+
+    def menu(self, text: str, items: list[tuple[str, str]], cancel: str = "Back", start: str = "") -> str:
+        if self.plain:
+            print(f"\n{text}")
+            for key, label in items:
+                print(f"  {key}) {label}")
+            while True:
+                got = self._ask(f"Choose (blank = {cancel.lower()}): ")
+                if not got:
+                    raise Back
+                if got in [k for k, _ in items]:
+                    return got
+        flat = [x for item in items for x in item]
+        n = min(len(items), 10)
+        return self._box(["--cancel-button", cancel, *(["--default-item", start] if start else []), "--menu"],
+                         text, [str(n), *flat], n)
+
+    def text(self, prompt: str, default: str = "") -> str:
+        if self.plain:
+            return self._ask(f"\n{prompt} [{default}]: ") or default
+        return self._box(["--inputbox"], prompt, [default])
+
+    def pause(self, prompt: str = "Press Enter when that's done (Ctrl+C to go back) ") -> None:
+        try:
+            self._ask("\n" + prompt)
+        except KeyboardInterrupt:
+            print()
+            raise Back from None
+
+
+class JsonUI(UI):
+    """The same steps for a program: events out and answers in, one JSON object per line."""
+
+    def __init__(self):
+        super().__init__(True)
+        self._in: queue.Queue = queue.Queue()
+        self._next = 0
+        self._closed = False
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict):
+                self._in.put(msg)
+        self._in.put(None)  # the other side went away
+
+    def emit(self, event: str, **data) -> None:
+        try:
+            sys.stdout.write(json.dumps({"event": event, **data}) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, ValueError):
+            self._closed = True
+
+    def say(self, text: str) -> None:
+        if text.strip():
+            self.emit("say", text=text.strip())
+
+    def heading(self, text: str) -> None:
+        self.emit("heading", text=text)
+
+    def log(self, text: str) -> None:
+        if text.strip():
+            self.emit("log", text=text.rstrip())
+
+    def steps(self, title: str, items: list[str]) -> None:
+        self.emit("steps", title=title, steps=items)
+
+    def qr(self, purpose: str, data: str, fallback: str) -> None:
+        self.emit("qr", purpose=purpose, data=data, fallback=fallback)
+
+    def waiting(self, what: str, skippable: bool) -> None:
+        self.emit("waiting", text=what, skippable=skippable)
+
+    def hint(self, text: str) -> None:
+        self.emit("hint", text=text)
+
+    def waited(self, ok: bool) -> None:
+        self.emit("waited", ok=ok)
+
+    def message(self, text: str) -> None:
+        self.emit("notice", text=text)
+
+    def cancelled(self) -> bool:
+        while not self._closed:
+            try:
+                msg = self._in.get_nowait()
+            except queue.Empty:
+                return False
+            if msg is None:
+                self._closed = True
+            elif msg.get("cancel"):
+                return True
+        return True
+
+    def _request(self, kind: str, **data):
+        self._next += 1
+        self.emit("ask", id=self._next, kind=kind, **data)
+        while not self._closed:
+            msg = self._in.get()
+            if msg is None:
+                self._closed = True
+            elif msg.get("cancel"):
+                raise Back
+            elif msg.get("id") == self._next:  # anything else answers an older question
+                return msg.get("answer")
+        raise Back
+
+    def confirm(self, text: str, yes: str = "Yes", no: str = "No") -> bool:
+        return self._request("confirm", text=text, yes=yes, no=no) is True
+
+    def menu(self, text: str, items: list[tuple[str, str]], cancel: str = "Back", start: str = "") -> str:
+        while True:
+            got = self._request("choice", text=text, options=[{"id": k, "label": v} for k, v in items])
+            if got in [k for k, _ in items]:
+                return got
+
+    def text(self, prompt: str, default: str = "") -> str:
+        got = self._request("text", text=prompt, default=default)
+        return got.strip() or default if isinstance(got, str) else default
+
+    def pause(self, prompt: str = "Continue when that's done") -> None:
+        self._request("continue", text=re.sub(r"\s*\(Ctrl\+C.*\)", "", prompt)
+                      .replace("Press Enter", "Continue").strip())
+
+    def terminal(self, script: str) -> None:
+        # Needs a real terminal: the program opens one as the lab user, then answers
+        self._request("terminal", user=LAB, command="bash -lc " + shlex.quote(f"cd ~/lab && {script}"))
+
+    def authorize(self) -> bool:
+        if run(["sudo", "-n", "true"]).returncode == 0:
+            return True
+        for attempt in range(3):
+            pw = self._request("password", text="Your password on the box (for sudo)", retry=attempt > 0)
+            if isinstance(pw, str) and run(["sudo", "-S", "-v"], 30, pw + "\n").returncode == 0:
+                return True
+        return False
+
+
+ui: UI = UI(True)
+
+
+def keep_authorized() -> None:
+    """Adding a phone can outlast sudo's timeout, so refresh it while we're running."""
+    def loop() -> None:
+        while True:
+            time.sleep(120)
+            run(["sudo", "-n", "-v"])
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def wait_for(what: str, check, timeout: float = 300, every: float = 2, skippable: bool = False):
+    """Poll until check() returns something truthy. check may return a str starting with
+    'hint:' to show the person what's holding things up. Cancelling goes back."""
+    start, shown, got = time.time(), "", None
+    ui.waiting(what, skippable)
+    try:
+        while time.time() - start < timeout:
+            got = check()
+            if isinstance(got, str) and got.startswith("hint:"):
+                if got != shown:
+                    ui.hint(got[5:].strip())
+                    shown = got
+                got = None
+            elif got:
+                break
+            if ui.cancelled():
+                raise Back
+            time.sleep(every)
+    except KeyboardInterrupt:
+        print()
+        raise Back from None
+    ui.waited(bool(got))
+    return got or None
+
+
+def wait_or_skip(what: str, check, timeout: float) -> bool:
+    """Like wait_for, but cancelling only stops waiting: what's been set up so far is kept."""
+    try:
+        return bool(wait_for(what, check, timeout, skippable=True))
+    except Back:
+        return False
+
+
+# ------------------------------------------------------------------ config files
+def read_conf(name: str) -> list[list[str]]:
+    rows = []
+    for line in lab(f"cat ~/lab/{name} 2>/dev/null").stdout.splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and "REPLACE_WITH" not in line:
+            rows.append(line.split())
+    return rows
+
+
+def edit_conf(text: str, name: str, row: list[str] | None) -> str:
+    """Replace (or remove, with row=None) one phone's line. Comments and other phones are
+    kept; unfilled example lines are dropped."""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and ("REPLACE_WITH" in s or s.split()[0] == name):
+            continue
+        out.append(line)
+    if row:
+        out.append("   ".join(row))
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def write_conf(file: str, name: str, row: list[str] | None) -> None:
+    text = lab(f"cat ~/lab/{file} 2>/dev/null").stdout
+    with tempfile.NamedTemporaryFile("w", suffix=".conf") as t:
+        t.write(edit_conf(text, name, row))
+        t.flush()
+        p = root("install", "-m", "644", "-o", LAB, "-g", LAB, t.name, f"{LAB_HOME}/lab/{file}")
+    if p.returncode:
+        raise RuntimeError(f"couldn't write {file}: {last_line(p)}")
+
+
+def phones() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for r in read_conf("capture.conf"):
+        if len(r) >= 4:
+            ap = r[3].startswith("ap:")
+            out[r[0]] = {"name": r[0], "type": r[1], "serial": r[2], "mode": "ap" if ap else "wireguard",
+                         "ip": r[3][3:] if ap else None, "port": None if ap else r[3],
+                         "extra": r[4] if len(r) > 4 else "-"}
+    return out
+
+
+def verified() -> dict[str, str]:
+    try:
+        return json.loads(lab("cat ~/lab/captures/.setup.json 2>/dev/null").stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def set_verified(name: str, when: str | None) -> None:
+    v = verified()
+    v.pop(name, None)
+    if when:
+        v[name] = when
+    lab(f"printf %s {shlex.quote(json.dumps(v))} > ~/lab/captures/.setup.json")
+
+
+# ------------------------------------------------------------------ access point
+def ap_info() -> dict[str, str] | None:
+    p = root("cat", "/etc/lab/ap.env")
+    if p.returncode:
+        return None
+    return dict(x.split("=", 1) for x in p.stdout.split("\n") if "=" in x)
+
+
+def leases() -> list[dict[str, str]]:
+    out = []
+    for line in root("cat", LEASES).stdout.splitlines():
+        f = line.split()
+        if len(f) >= 4 and MAC_RE.match(f[1].lower()):
+            out.append({"mac": f[1].lower(), "ip": f[2], "host": "" if f[3] == "*" else f[3]})
+    return out
+
+
+def parse_hosts(text: str) -> list[dict[str, str]]:
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^dhcp-host=([0-9A-Fa-f:]{17}),([^,]+),([\d.]+)\s*$", line.strip())
+        if m:
+            out.append({"mac": m[1].lower(), "name": m[2], "ip": m[3]})
+    return out
+
+
+def pick_ip(hosts: list[dict[str, str]], used: set[str], name: str, subnet: str) -> str:
+    """Keep the phone's address if it has one, else the lowest free one from .11."""
+    for h in hosts:
+        if h["name"] == name and h["ip"].startswith(subnet + "."):
+            return h["ip"]
+    taken = used | {h["ip"] for h in hosts}
+    for n in range(11, 100):
+        if f"{subnet}.{n}" not in taken:
+            return f"{subnet}.{n}"
+    raise RuntimeError("no free address left on the lab Wi-Fi")
+
+
+def fix_ip(name: str, mac: str, subnet: str) -> str:
+    text = root("cat", AP_HOSTS).stdout
+    hosts = parse_hosts(text)
+    used = {p["ip"] for p in phones().values() if p["ip"] and p["name"] != name}
+    ip = pick_ip(hosts, used, name, subnet)
+    keep = []
+    for line in text.splitlines():
+        h = parse_hosts(line)
+        if h and (h[0]["name"] == name or h[0]["mac"] == mac):
+            continue
+        keep.append(line)
+    keep.append(f"dhcp-host={mac},{name},{ip}")
+    p = root("tee", AP_HOSTS, stdin="\n".join(keep) + "\n")
+    if p.returncode:
+        raise RuntimeError(f"couldn't write {AP_HOSTS}: {last_line(p)}")
+    p = root("systemctl", "restart", "dnsmasq")
+    if p.returncode:
+        raise RuntimeError(f"dnsmasq didn't restart: {last_line(p)}")
+    return ip
+
+
+def wifi_adapters() -> list[dict[str, str]]:
+    """Wireless adapters that could be the access point (never the box's own uplink)."""
+    up = run(["ip", "-o", "-4", "route", "show", "default"]).stdout.split()
+    uplink = up[up.index("dev") + 1] if "dev" in up else ""
+    out = []
+    for d in sorted(Path("/sys/class/net").glob("*/wireless")):
+        n = d.parent.name
+        if n != uplink:
+            out.append({"name": n, "mac": (d.parent / "address").read_text().strip()})
+    return out
+
+
+def do_ap() -> bool | None:
+    ui.heading("Wi-Fi access point")
+    info = ap_info()
+    if info and active(f"hostapd@{AP_IFACE}"):
+        ui.say(f"Running: network {info.get('AP_SSID')}. Scan to join (test phones only):")
+        wifi_code(info)
+        ui.pause("Press Enter to go back ")
+        return
+    found = wifi_adapters()
+    if not found:
+        ui.message("No spare Wi-Fi adapter found.\n\nThe access point is optional, but it's the best way to capture: "
+                   "every phone gets a full packet capture, with no VPN on the phone. It needs a USB adapter with "
+                   "access-point support and a driver in the Linux kernel, such as the ALFA AWUS036ACM.\n\n"
+                   "Plug one into a rear USB port and choose this again. Without it, phones use WireGuard instead.")
+        return False
+    mac = found[0]["mac"]
+    if len(found) > 1:
+        i = ui.menu("Which adapter should be the access point?",
+                    [(str(n + 1), f"{a['name']}  {a['mac']}") for n, a in enumerate(found)])
+        mac = found[int(i) - 1]["mac"]
+    root("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-qq", "iw", timeout=300)
+    if not re.search(r"^\s*\*\s+AP\s*$", run(["iw", "list"]).stdout, re.M):
+        ui.message("This adapter's driver doesn't support access-point mode, so it can't be used for this.")
+        return False
+    country = ui.text("Two-letter country code (sets which Wi-Fi channels are legal):", "US").upper()
+    if not re.match(r"^[A-Z]{2}$", country):
+        ui.message(f"'{country}' isn't a two-letter country code.")
+        return False
+    with subprocess.Popen(["sudo", "bash", str(SHARE / "setup-wifi-ap.sh"), "--lab-user", LAB, "--mac", mac,
+                           "--country", country], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as p:
+        for line in p.stdout or []:
+            if "assphrase" not in line:
+                ui.log(line.rstrip())
+    if p.returncode == 0:
+        ui.message("The access point is running. Phones on it reach the internet, but not your home network "
+                   "or each other. You can add phones to it now.")
+    else:
+        ui.message("The access point didn't start. The reason is in the output above.\n\nIf it mentions the "
+                   f"channel, try 2.4 GHz:\nsudo bash {SHARE}/setup-wifi-ap.sh --lab-user {LAB} --channel 6")
+        return False
+    return True
+
+
+def wifi_qr(info: dict[str, str]) -> str:
+    def esc(s: str) -> str:
+        return re.sub(r'([\\;,:"])', r"\\\1", s)
+    return f"WIFI:T:WPA;S:{esc(info.get('AP_SSID', ''))};P:{esc(info.get('AP_PASSPHRASE', ''))};;"
+
+
+def wifi_code(info: dict[str, str]) -> None:
+    ui.qr("wifi", wifi_qr(info), f"  Network: {info.get('AP_SSID')}   Passphrase: {info.get('AP_PASSPHRASE')}")
+
+
+# ------------------------------------------------------------------ Claude
+def claude_signed_in() -> bool:
+    return lab("claude auth status", 30).returncode == 0
+
+
+def do_claude() -> bool | None:
+    ui.heading("Claude")
+    if not claude_signed_in():
+        ui.say("Signing in. Open the address it prints on any computer or phone, approve, and\n"
+               "paste the code back if it asks for one.\n")
+        ui.terminal("claude auth login")
+        if not claude_signed_in():
+            ui.message("Claude isn't signed in yet. You can try again from the menu.")
+            return False
+    ui.say("Signed in.")
+    if active("claude-rc"):
+        ui.message("Claude is signed in, and Remote Control is running. The box shows up in the Claude app and at "
+                   "claude.ai/code.")
+        return
+    if not ui.confirm("Set up Remote Control?\n\nIt lets you run tests from the Claude app on your phone or from "
+                      "claude.ai/code. It needs a paid Claude plan.\n\nAnyone who gets into your Claude account could "
+                      "then run commands on this box, so turn on two-factor and 'Require trusted devices' in "
+                      "your Claude settings."):
+        return
+    ui.say("\nStep 1 of 2: Claude opens. If it asks whether you trust the folder, say yes.\nThen type /exit.\n")
+    ui.pause("Press Enter to open it ")
+    ui.terminal("claude")
+    ui.say("\nStep 2 of 2: Remote Control starts. Answer y to enable it, and choose 'worktree' if\n"
+           "asked for a spawn mode. Once it says Connected, press Ctrl+C.\n")
+    ui.pause("Press Enter to start it ")
+    ui.terminal("claude remote-control")
+    ui.say("\nTurning on the background service...")
+    root("systemctl", "enable", "--now", "claude-rc")
+    time.sleep(8)
+    if active("claude-rc"):
+        ui.message("Remote Control is running and starts by itself after a reboot. Look for this box in the "
+                   "Claude app or at claude.ai/code.")
+    else:
+        log = root("journalctl", "-u", "claude-rc", "-n", "8", "--no-pager", "-o", "cat").stdout
+        ui.message(f"The service didn't stay up. Its last messages:\n\n{log[-900:]}")
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ adding phones
+def slug(model: str) -> str:
+    words = [w for w in re.split(r"[^a-z0-9]+", model.lower())
+             if w and w not in ("google", "motorola", "samsung", "xiaomi", "oneplus")]
+    s = ""
+    for w in words:  # whole words, up to 16 characters
+        if len(s) + len(w) + 1 > 16:
+            break
+        s = f"{s}-{w}" if s else w
+    return s if NAME_RE.match(s) else "phone"
+
+
+def choose_name(suggest: str) -> str:
+    have = phones()
+    while suggest in have:
+        m = re.match(r"^(.*?)(\d*)$", suggest)
+        suggest = f"{m[1][:13]}{int(m[2] or 1) + 1}"
+    while True:
+        n = ui.text("Short name for this phone (used in every command, e.g. pixel):", suggest).lower()
+        if n == "all" or not NAME_RE.match(n):
+            ui.message("Use 1-16 lowercase letters, digits, - or _, starting with a letter. 'all' is reserved.")
+        elif n in have:
+            ui.message(f"There's already a phone called {n}. Pick another name, or remove that one first.")
+        else:
+            return n
+
+
+def adb_devices() -> dict[str, str]:
+    out = {}
+    for line in lab("adb devices").stdout.splitlines():
+        f = line.split("\t")
+        if len(f) == 2:
+            out[f[0].strip()] = f[1].strip()
+    return out
+
+
+def find_android() -> str:
+    known = {p["serial"] for p in phones().values()}
+    ui.steps("On the phone:", [
+        "Settings > About phone: tap Build number 7 times.",
+        "Settings > System > Developer options: turn on USB debugging and Stay awake.",
+        "Set the screen lock to None or Swipe (a PIN blocks tests after a reboot).",
+        "Plug it into the box with a data cable. When it asks to allow USB debugging, tick Always allow, then Allow.",
+    ])
+
+    def check():
+        new = {s: st for s, st in adb_devices().items() if s not in known}
+        ready = [s for s, st in new.items() if st == "device"]
+        if ready:
+            return ready
+        if any(st == "unauthorized" for st in new.values()):
+            return "hint: Found it. Unlock the phone and approve the USB debugging prompt."
+        if any("permission" in st for st in new.values()):
+            return "hint: Found it, but the box may not use it. Its USB vendor may be missing from " \
+                   "/etc/udev/rules.d/51-android-lab.rules (see lsusb)."
+        return "hint: Not seen yet. If it's plugged in, try another cable (many only charge) or a rear port."
+
+    lab("adb start-server")
+    ready = wait_for("a new Android phone with USB debugging allowed", check, 600)
+    if not ready:
+        raise Back
+    if len(ready) == 1:
+        return ready[0]
+    items = [(str(i + 1), f"{adb(s, 'shell', 'getprop', 'ro.product.model')}  {s}") for i, s in enumerate(ready)]
+    return ready[int(ui.menu("Several new phones are connected. Which one?", items)) - 1]
+
+
+def add_android() -> None:
+    ui.heading("Add an Android phone")
+    serial = find_android()
+    model = adb(serial, "shell", "getprop", "ro.product.model")
+    ver = adb(serial, "shell", "getprop", "ro.build.version.release")
+    ui.say(f"\nFound {model}, Android {ver}.")
+    name = choose_name(slug(model))
+    info = ap_info() if active(f"hostapd@{AP_IFACE}") else None
+    if info:
+        col4, extra = "ap:" + join_android(serial, name, info), "-"
+    else:
+        col4, extra = wireguard_phone(name, "android")
+    write_conf("devices.conf", name, [name, serial, "-", "-"])
+    write_conf("capture.conf", name, [name, "android", serial, col4, extra])
+    ui.say(f"\nSaved {name} to devices.conf and capture.conf.")
+    after_add(name)
+
+
+def join_android(serial: str, name: str, info: dict[str, str]) -> str:
+    ssid, subnet = info["AP_SSID"], info["AP_SUBNET"]
+    if not ui.confirm(f"Join {name} to the lab Wi-Fi ({ssid})?\n\nThis also turns its mobile data off, so all of its "
+                      "traffic goes through the box. If the WireGuard app is on, switch its tunnel off first.",
+                      "Join", "Cancel"):
+        raise Back
+
+    def wifi_ip():
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", adb(serial, "shell", "ip -4 -o addr show wlan0"))
+        return m[1] if m and m[1].startswith(subnet + ".") else None
+
+    adb(serial, "shell", "svc data disable")
+    adb(serial, "shell", "svc wifi enable")
+    ip = wifi_ip()
+    if not ip:
+        time.sleep(2)
+        adb(serial, "shell", f"cmd wifi connect-network {shlex.quote(ssid)} wpa2 {shlex.quote(info['AP_PASSPHRASE'])}")
+        ip = wait_for(f"{name} to join {ssid}", wifi_ip, 40)
+    if not ip:
+        ui.say(f"\nIt didn't join by itself. On the phone, open Wi-Fi settings and join {ssid} by scanning this:\n")
+        wifi_code(info)
+        ip = wait_for(f"{name} to join {ssid}", wifi_ip, 300)
+    if not ip:
+        raise RuntimeError(f"{name} didn't join {ssid}")
+    mac = wait_for("its address to show up", lambda: next((x["mac"] for x in leases() if x["ip"] == ip), None), 30)
+    if not mac:
+        raise RuntimeError(f"{name} is on the Wi-Fi at {ip}, but dnsmasq has no lease for it")
+    fixed = fix_ip(name, mac, subnet)
+    if ip != fixed:
+        ui.say(f"Giving it the fixed address {fixed}...")
+        adb(serial, "shell", "svc wifi disable")
+        time.sleep(2)
+        adb(serial, "shell", "svc wifi enable")
+        if not wait_or_skip(f"{name} to come back as {fixed}", lambda: wifi_ip() == fixed, 60):
+            ui.say(f"  It hasn't switched yet. Turn its Wi-Fi off and on; it should get {fixed}.")
+    return fixed
+
+
+def find_iphone() -> str:
+    known = {p["serial"] for p in phones().values()}
+    ui.say("\nUnlock the iPhone and plug it into the box.\n")
+
+    def check():
+        return [u for u in lab("idevice_id -l").stdout.split() if u not in known] or None
+
+    got = wait_for("a new iPhone", check, 600)
+    if not got:
+        raise Back
+    udid = got[0]
+    if len(got) > 1:
+        udid = got[int(ui.menu("Several new iPhones are connected. Which one?",
+                               [(str(i + 1), u) for i, u in enumerate(got)])) - 1]
+
+    def paired():
+        p = lab(f"idevicepair -u {shlex.quote(udid)} pair", 30)
+        if p.returncode == 0 and "SUCCESS" in p.stdout:
+            return True
+        return "hint: Tap Trust on the iPhone and enter its passcode."
+
+    if not wait_for("the iPhone to trust this box", paired, 300, 3):
+        raise Back
+    return udid
+
+
+def developer_mode(udid: str) -> None:
+    q = shlex.quote(udid)
+
+    def on():
+        return lab(f"pymobiledevice3 amfi developer-mode-status --udid {q}", 30).stdout.strip().lower().endswith("true")
+
+    if not on():
+        lab(f"pymobiledevice3 amfi reveal-developer-mode --udid {q}", 30)
+        ui.steps("Turn on Developer Mode, which launching apps and taking screenshots needs:", [
+            "On the iPhone: Settings > Privacy & Security > Developer Mode > on.",
+            "Let it restart, unlock it, and tap Turn On when it asks.",
+        ])
+        if not wait_for("Developer Mode", on, 600, 4):
+            ui.say("  Still off. You can turn it on later; captures work without it.")
+            return
+    ui.say("Developer Mode is on.")
+    p = lab(f"pymobiledevice3 mounter auto-mount --udid {q}", 180)
+    if p.returncode and "already" not in (p.stdout + p.stderr).lower():
+        ui.say(f"  Couldn't mount the developer disk image: {last_line(p)}\n  Unlock the iPhone and run, as {LAB}: "
+              "pymobiledevice3 mounter auto-mount")
+
+
+def find_wda(udid: str) -> str:
+    """The WebDriverAgent runner's bundle id, if it's installed on the iPhone."""
+    p = lab(f"pymobiledevice3 apps list --type User --udid {shlex.quote(udid)}", 60)
+    ids = re.findall(r'"([A-Za-z0-9.-]+\.xctrunner)"', p.stdout)
+    return ids[0] if ids else "-"
+
+
+def add_iphone() -> None:
+    ui.heading("Add an iPhone")
+    udid = find_iphone()
+    q = shlex.quote(udid)
+    model = lab(f"ideviceinfo -u {q} -k ProductType").stdout.strip()
+    ver = lab(f"ideviceinfo -u {q} -k ProductVersion").stdout.strip()
+    ui.say(f"\nFound {model}, iOS {ver}.")
+    name = choose_name("iphone")
+    developer_mode(udid)
+    wda = find_wda(udid)
+    info = ap_info() if active(f"hostapd@{AP_IFACE}") else None
+    if info:
+        col4 = "ap:" + join_iphone(name, info)
+    else:
+        col4, _ = wireguard_phone(name, "ios")
+    write_conf("capture.conf", name, [name, "ios", udid, col4, wda])
+    ui.say(f"\nSaved {name} to capture.conf.")
+    if wda == "-":
+        ui.say("WebDriverAgent isn't on this iPhone, so tests can't tap or type on it yet. It's built\n"
+              "once on a Mac: see 'WebDriverAgent' in docs/phone-setup.md, then add its bundle id\n"
+              "as the last column of the iPhone's line in ~/lab/capture.conf.")
+    after_add(name)
+
+
+def join_iphone(name: str, info: dict[str, str]) -> str:
+    ssid, subnet = info["AP_SSID"], info["AP_SUBNET"]
+    ui.steps("Put the iPhone on the lab Wi-Fi:", [
+        "Turn off Cellular Data, and any VPN.",
+        f"Point its camera at this code and join {ssid}.",
+        f"In Settings > Wi-Fi > {ssid} (i), set Private Wi-Fi Address to Fixed.",
+    ])
+    wifi_code(info)
+    ui.pause()
+
+    def candidates():
+        fixed = {h["mac"] for h in parse_hosts(root("cat", AP_HOSTS).stdout) if h["name"] != name}
+        return [x for x in leases() if x["mac"] not in fixed] or None
+
+    while True:
+        got = wait_for(f"a new device on {ssid}", candidates, 300)
+        if not got:
+            raise Back
+        items = [(str(i + 1), f"{x['host'] or 'unnamed device'}  {x['ip']}  {x['mac']}") for i, x in enumerate(got)]
+        # Another device may be on the network, so always have the person confirm
+        pick = ui.menu(f"Which one is the iPhone? Its address is under Settings > Wi-Fi > {ssid} (i).",
+                       [*items, ("r", "Not listed: look again")])
+        if pick != "r":
+            break
+        time.sleep(3)
+    dev = got[int(pick) - 1]
+    fixed = fix_ip(name, dev["mac"], subnet)
+    if dev["ip"] != fixed:
+        ui.say(f"\nIts fixed address will be {fixed}. Turn the iPhone's Wi-Fi off and on again.")
+        if not wait_or_skip(f"{name} to come back as {fixed}",
+                            lambda: any(x["mac"] == dev["mac"] and x["ip"] == fixed for x in leases()), 180):
+            ui.say(f"  Not seen yet. It should get {fixed} the next time it joins.")
+    return fixed
+
+
+def wireguard_phone(name: str, kind: str) -> tuple[str, str]:
+    """Without an access point: give the phone its own WireGuard tunnel into mitmproxy."""
+    used = {p["port"] for p in phones().values() if p["port"]}
+    port = next(str(n) for n in range(51820, 51830) if str(n) not in used)
+    ui.say("\nNo access point, so this phone will use WireGuard. Creating its tunnel...")
+    # mitmdump creates the keys on first start and prints the phone's side of the config
+    conf = f"$HOME/.mitmproxy/wg-{name}.conf"
+    p = lab(f'mkdir -p ~/.mitmproxy && chmod 700 ~/.mitmproxy && timeout 8 mitmdump --mode "wireguard:{conf}@{port}"', 30)
+    m = re.search(r"\[Interface\].*?Endpoint = \S+", p.stdout + p.stderr, re.S)
+    if not m:
+        raise RuntimeError(f"mitmproxy didn't create a WireGuard config: {last_line(p)}")
+    ui.say("\nOn the phone, install the WireGuard app, tap + and scan this code:\n")
+    ui.qr("wireguard", m[0], m[0])
+    tunnel = "-"
+    if kind == "android":
+        ui.pause()
+        tunnel = ui.text("What did you name the tunnel in the WireGuard app? (letters, digits, _ or -)", name)
+        if not re.match(r"^[A-Za-z0-9_=+.-]{1,15}$", tunnel):
+            tunnel = "-"
+        ui.say("In the app's settings, turn on 'Allow remote control apps', so captures can switch\n"
+              "the tunnel on and off. Leave the tunnel off for now.")
+    else:
+        ui.say("Leave the tunnel off for now. You switch it by hand for each capture on an iPhone.")
+    ui.pause()
+    return port, tunnel
+
+
+def after_add(name: str) -> None:
+    if ui.confirm(f"{name} is added.\n\nNext is the certificate that lets the box decrypt its HTTPS, and a short test. "
+                  "It takes a few minutes. Do it now?", "Continue", "Later"):
+        do_certificate(name)
+        do_test(name)
+
+
+# ------------------------------------------------------------------ certificate and test
+def capture(name: str, label: str) -> str:
+    p = lab(f"capturectl start {shlex.quote(name)} {shlex.quote(label)}", 90)
+    if p.returncode:
+        raise RuntimeError(f"couldn't start a capture: {last_line(p)}")
+    return p.stdout.strip().splitlines()[-1]
+
+
+def stop_capture(name: str) -> None:
+    lab(f"capturectl stop {shlex.quote(name)}", 120)
+
+
+def do_certificate(name: str) -> None:
+    p = phones()[name]
+    ui.heading(f"Certificate on {name}")
+    if p["type"] == "android":
+        lab("[ -f ~/.mitmproxy/mitmproxy-ca-cert.cer ] || timeout 6 mitmdump -q --listen-port 18999", 20)
+        got = lab(f"adb -s {shlex.quote(p['serial'])} push ~/.mitmproxy/mitmproxy-ca-cert.cer "
+                  "/sdcard/Download/mitmproxy-ca.crt", 30)
+        if got.returncode:
+            raise RuntimeError(f"couldn't copy the certificate to the phone: {last_line(got)}")
+        adb(p["serial"], "shell", "am start -a android.settings.SECURITY_SETTINGS")
+        ui.steps("The certificate is on the phone, and its security settings should be open:", [
+            "Find 'Encryption & credentials' (or search settings for: CA certificate).",
+            "Install a certificate > CA certificate > Install anyway.",
+            "Pick mitmproxy-ca.crt in Downloads.",
+        ])
+        if adb(p["serial"], "shell", "command -v su"):
+            ui.say("This phone looks rooted. To decrypt all apps rather than just the browser, also\n"
+                  "install the AlwaysTrustUserCerts module (docs/phone-setup.md) and reboot it.")
+        ui.pause()
+        return
+    if p["mode"] == "wireguard":
+        ui.say("Switch the WireGuard tunnel on.")
+    ui.say("Starting a capture so the iPhone can fetch the certificate...")
+    capture(name, "setup-cert")
+    try:
+        ui.steps("On the iPhone:", [
+            "In Safari, open http://mitm.it, tap the Apple button, and allow the download.",
+            "Settings > General > VPN & Device Management: install the mitmproxy profile.",
+            "Settings > General > About > Certificate Trust Settings (at the bottom): turn on mitmproxy. "
+            "HTTPS stays encrypted without this step.",
+        ])
+        ui.pause()
+    finally:
+        stop_capture(name)
+
+
+def judge(har: str, log: str, marker: str) -> str:
+    """What a test capture shows: 'ok', 'untrusted' (the phone refused the certificate),
+    'other' (traffic, but not the test page) or 'nothing'."""
+    try:
+        entries = json.loads(har)["log"]["entries"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        entries = []
+    urls = [e.get("request", {}).get("url", "") for e in entries]
+    if any(u.startswith("https://") and marker in u for u in urls):
+        return "ok"
+    if any("client tls handshake failed" in x.lower() and "example.com" in x for x in log.splitlines()):
+        return "untrusted"
+    return "other" if urls or "handshake failed" in log.lower() else "nothing"
+
+
+def do_test(name: str) -> str:
+    p = phones()[name]
+    ui.heading(f"Test {name}")
+    marker = "labtest" + secrets.token_hex(3)
+    url = f"https://example.com/?{marker}"
+    if p["type"] == "android":
+        lab(f"phonectl start {shlex.quote(name)}", 240)
+    folder = capture(name, "setup-test")
+    try:
+        if p["type"] == "android":
+            time.sleep(2)
+            adb(p["serial"], "shell", f"am start -a android.intent.action.VIEW -d {shlex.quote(url)}")
+            ui.say(f"Opening {url} on the phone.\nIf the browser shows a welcome screen, tap through it "
+                  "without signing in,\nuntil you see 'Example Domain'.")
+        else:
+            if p["mode"] == "wireguard":
+                ui.say("Make sure the WireGuard tunnel is on.")
+            ui.say(f"On the iPhone, open this in Safari (or scan it with the camera):\n\n  {url}\n")
+            ui.qr("url", url, "")
+        ui.pause("Press Enter once the page shows (or shows an error) ")
+    finally:
+        stop_capture(name)
+    q = shlex.quote(folder)
+    result = judge(lab(f"cat {q}/traffic.har 2>/dev/null").stdout, lab(f"cat {q}/mitmdump.log 2>/dev/null").stdout, marker)
+    if result == "ok":
+        set_verified(name, time.strftime("%Y-%m-%d"))
+        ui.message(f"{name} works: the box captured the page and decrypted its HTTPS.\n\nThe capture is in {folder}.")
+        return result
+    set_verified(name, None)
+    ui.message({
+        "untrusted": f"{name}'s traffic reaches the box, but the phone doesn't trust the certificate yet.\n\n"
+                     "Redo the certificate step. On an iPhone, check that mitmproxy is turned on under Settings > "
+                     "General > About > Certificate Trust Settings.",
+        "other": f"The box captured traffic from {name}, but not the test page.\n\nCheck that the page really loaded, "
+                 "then run the test again.",
+        "nothing": f"The box captured nothing from {name}.\n\nCheck that it's on the lab Wi-Fi (or that its WireGuard "
+                   "tunnel is on), and that mobile data is off. If it uses the lab Wi-Fi, its address must be "
+                   f"{p['ip'] or 'the one in capture.conf'}.",
+    }[result] + f"\n\nThe capture is in {folder}.")
+    return result
+
+
+# ------------------------------------------------------------------ status and menus
+def status() -> dict:
+    conn = adb_devices()
+    iphones = set(lab("idevice_id -l").stdout.split())
+    v = verified()
+    ph = []
+    for p in phones().values():
+        st = conn.get(p["serial"], "absent") if p["type"] == "android" else \
+            ("connected" if p["serial"] in iphones else "absent")
+        ph.append({**p, "state": st, "decryption_verified": v.get(p["name"])})
+    info = ap_info()
+    ts = run(["tailscale", "ip", "-4"]).stdout.split()
+    return {
+        "protocol": PROTOCOL,
+        "lab_user": LAB,
+        "claude_signed_in": claude_signed_in(),
+        "remote_control": active("claude-rc"),
+        "access_point": {"configured": bool(info), "running": active(f"hostapd@{AP_IFACE}"),
+                         "ssid": info.get("AP_SSID") if info else None,
+                         "adapter_available": bool(info) or bool(wifi_adapters())},
+        "phones": ph,
+        "tailscale_ip": ts[0] if ts else None,
+    }
+
+
+def phone_line(p: dict) -> str:
+    where = f"Wi-Fi {p['ip']}" if p["mode"] == "ap" else f"WireGuard :{p['port']}"
+    state = {"device": "connected"}.get(p["state"], p["state"])
+    return f"{p['type']}, {state}, {where}, " + ("HTTPS checked" if p["decryption_verified"] else "HTTPS not checked")
+
+
+def print_status(s: dict) -> None:
+    def row(ok: bool, what: str, detail: str) -> None:
+        print(f"  [{'x' if ok else ' '}] {what:<16} {detail}")
+    ap = s["access_point"]
+    row(s["claude_signed_in"], "Claude", "signed in" if s["claude_signed_in"] else "not signed in")
+    row(s["remote_control"], "Remote Control", "running" if s["remote_control"] else "off")
+    row(ap["running"], "Access point", f"running ({ap['ssid']})" if ap["running"] else "off (optional)")
+    for p in s["phones"]:
+        row(bool(p["decryption_verified"]), p["name"], phone_line(p))
+    if not s["phones"]:
+        row(False, "Phones", "none added")
+
+
+def do_mac() -> None:
+    s = status()
+    r = run(["ip", "-o", "-4", "route", "get", "1.1.1.1"]).stdout
+    m = re.search(r"src (\S+)", r)
+    ip = s["tailscale_ip"] or (m[1] if m else "<box IP>")
+    ui.heading("Connect your Mac")
+    print(textwrap.dedent(f"""
+        Add this to ~/.ssh/config on the Mac:
+
+          Host testbox
+            HostName {ip}
+            User {os.environ.get('USER', 'you')}
+
+          Host testbox-claude
+            HostName {ip}
+            User {LAB}
+
+        Then check it:  ssh testbox-claude phonectl list
+
+        docs/mac-setup.md covers seeing phone screens (phone-screen) and LM Studio.
+    """))
+    if not s["tailscale_ip"]:
+        print("That address only works on your home network. For access from anywhere, run\n"
+              "bootstrap.sh --tailscale.")
+    if root("test", "-f", f"{LAB_HOME}/.ssh/authorized_keys").returncode:
+        print(f"\n{LAB} has no SSH key yet. Copy yours to this box (ssh-copy-id), then run bootstrap.sh again.")
+    ui.pause("Press Enter to go back ")
+
+
+def do_check(name: str) -> str:
+    do_certificate(name)
+    return do_test(name)
+
+
+def do_remove(name: str) -> None:
+    if ui.confirm(f"Remove {name} from devices.conf and capture.conf?\n\nIts captures are kept, and nothing on the "
+                  "phone changes.", "Remove", "Cancel"):
+        write_conf("devices.conf", name, None)
+        write_conf("capture.conf", name, None)
+        set_verified(name, None)
+
+
+def do_phone(name: str) -> None:
+    pick = ui.menu(f"{name}: what next?", [("1", "Install the certificate, then test"), ("2", "Test HTTPS decryption"),
+                                           ("3", "Remove it from the lab")])
+    {"1": do_check, "2": do_test, "3": do_remove}[pick](name)
+
+
+def do_add() -> None:
+    kind = ui.menu("What kind of phone?", [("1", "Android"), ("2", "iPhone")])
+    add_android() if kind == "1" else add_iphone()
+
+
+ACTIONS = {"claude": do_claude, "access-point": do_ap, "add-android": add_android, "add-iphone": add_iphone}
+PHONE_ACTIONS = {"certificate": do_check, "test": do_test, "remove": do_remove}
+
+
+def step(fn, *args) -> dict:
+    """Run one step. Returns ok, plus why not (cancelled, error, failed) or a test's result."""
+    try:
+        got = fn(*args)
+    except (Back, KeyboardInterrupt):
+        ui.say("")
+        return {"ok": False, "reason": "cancelled"}
+    except (RuntimeError, OSError) as e:
+        ui.message(f"That didn't work: {e}")
+        return {"ok": False, "reason": "error", "message": str(e)}
+    if isinstance(got, str):
+        return {"ok": got == "ok", "result": got}
+    return {"ok": True} if got is not False else {"ok": False, "reason": "failed"}
+
+
+def do_action(words: list[str]) -> dict:
+    name = words[1] if len(words) == 2 else ""
+    if len(words) == 1 and words[0] in ACTIONS:
+        return step(ACTIONS[words[0]])
+    if name and words[0] in PHONE_ACTIONS:
+        if name not in phones():
+            return {"ok": False, "reason": "error", "message": f"there's no phone called {name}"}
+        return step(PHONE_ACTIONS[words[0]], name)
+    return {"ok": False, "reason": "error", "message": "unknown action: " + " ".join(words)}
+
+
+def main_menu() -> None:
+    while True:
+        print("\nChecking the lab...")
+        s = status()
+        claude = "running" if s["remote_control"] else "signed in, Remote Control off" if s["claude_signed_in"] else "to do"
+        ap = f"running ({s['access_point']['ssid']})" if s["access_point"]["running"] else "off (optional)"
+        items = [("1", f"Claude and Remote Control: {claude}"), ("2", f"Wi-Fi access point: {ap}"), ("3", "Add a phone")]
+        names = {}
+        for i, p in enumerate(s["phones"], 4):
+            names[str(i)] = p["name"]
+            items.append((str(i), f"{p['name']}: {phone_line(p)}"))
+        items.append(("m", "Connect your Mac"))
+        # Open with the next unfinished step highlighted
+        unchecked = next((k for k, n in names.items()
+                          if not next(p for p in s["phones"] if p["name"] == n)["decryption_verified"]), "")
+        todo = "1" if not s["remote_control"] else "2" if not s["access_point"]["running"] and not s["phones"] \
+            and wifi_adapters() else unchecked or "3"
+        try:
+            pick = ui.menu("Set up these in order. You can quit and come back at any time.\n"
+                           "Arrow keys to move, Enter to choose.", items, "Quit", todo)
+        except (Back, KeyboardInterrupt):
+            print("\nRun lab-setup to carry on, or lab-setup --status to see where things are.")
+            return
+        if pick in names:
+            step(do_phone, names[pick])
+        else:
+            step({"1": do_claude, "2": do_ap, "3": do_add, "m": do_mac}[pick])
+
+
+def main() -> int:
+    global ui
+    ap = argparse.ArgumentParser(prog="lab-setup", description="Guided setup for the mobile test lab")
+    ap.add_argument("--status", action="store_true", help="print the status and exit")
+    ap.add_argument("--json", action="store_true", help="with --status or --do: for programs")
+    ap.add_argument("--do", nargs="+", metavar="ACTION", help="run one step: claude, access-point, add-android, "
+                    "add-iphone, certificate NAME, test NAME, remove NAME")
+    ap.add_argument("--add-phone", action="store_true", help="add a phone, then exit")
+    ap.add_argument("--plain", action="store_true", help="plain prompts instead of dialog boxes")
+    a = ap.parse_args()
+    user = os.environ.get("USER") or run(["id", "-un"]).stdout.strip()
+    if os.geteuid() == 0 or user == LAB:
+        print("Run lab-setup as your admin user (it uses sudo), not as root or the lab user.", file=sys.stderr)
+        return 1
+    if run(["id", LAB]).returncode:
+        print(f"There's no '{LAB}' user. Run bootstrap.sh first.", file=sys.stderr)
+        return 1
+    ui = JsonUI() if a.json else UI(a.plain)
+    try:
+        if not ui.authorize():
+            raise Back
+    except Back:
+        if isinstance(ui, JsonUI):
+            ui.emit("done", ok=False, reason="not_authorized")
+        return 1
+    if a.status:
+        st = status()
+        if isinstance(ui, JsonUI):
+            ui.emit("status", **st)
+        else:
+            print_status(st)
+        return 0
+    keep_authorized()
+    if a.do:
+        res = do_action(a.do)
+        if isinstance(ui, JsonUI):
+            ui.emit("done", **res)
+        elif res.get("reason") == "error":
+            print(res.get("message"), file=sys.stderr)
+        return 0 if res["ok"] else 1
+    if a.json or (not sys.stdin.isatty() and not a.plain):
+        print("lab-setup needs a terminal. Programs can use --status --json and --do ACTION --json.", file=sys.stderr)
+        return 1
+    step(do_add) if a.add_phone else main_menu()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

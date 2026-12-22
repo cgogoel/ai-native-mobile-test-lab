@@ -5,7 +5,8 @@
 #   git clone https://github.com/cgogoel/ai-native-mobile-test-lab.git
 #   cd ai-native-mobile-test-lab && bash bootstrap.sh
 #
-# Run as your normal admin user (it uses sudo). Options:
+# Run as your normal admin user (it uses sudo). With no options in a terminal, it
+# shows a menu of them first. Options:
 #   --lab-user NAME   user the agents run as (default: claude)
 #   --tailscale       install Tailscale and bring it up (prints a login link)
 #   --http            also serve the lab MCP server over HTTP on the Tailscale IP
@@ -13,14 +14,16 @@
 #                     (Ubuntu's installer often leaves most of it unused)
 #   --wifi-ap         turn a USB Wi-Fi adapter into an isolated access point for
 #                     the phones (full PCAP for any phone, no VPN on the phone)
-#   --upgrade-tools   upgrade Frida, objection, mitmproxy and pymobiledevice3 if
-#                     already installed (then push a matching frida-server)
+#   --no-menu         don't ask; install the basics only
+#   --upgrade-tools   upgrade adb, Frida, objection, mitmproxy and pymobiledevice3
+#                     if already installed (then push a matching frida-server, and
+#                     update adb on the Mac)
 #
-# Some steps can't be automated: signing in to Claude, approving Remote
-# Control, phone setup (USB debugging, root, trust prompts, CA install).
-# The script ends with a checklist for those.
+# Some steps need you: signing in to Claude, and approvals on the phones. When this
+# finishes, run lab-setup, which walks you through them.
 
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo; echo "bootstrap.sh stopped at line $LINENO: $BASH_COMMAND" >&2; echo "Fix the problem above (often the network) and run it again: it is safe to rerun." >&2' ERR
 
 REPO_URL="https://github.com/cgogoel/ai-native-mobile-test-lab.git"
 LAB_USER=claude
@@ -40,6 +43,7 @@ while (($#)); do
     --resize-disk) WANT_RESIZE=1 ;;
     --wifi-ap) WANT_AP=1 ;;
     --upgrade-tools) WANT_UPGRADE=1 ;;
+    --no-menu) ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
@@ -66,6 +70,34 @@ as_lab() { sudo -u "$LAB_USER" -H bash -lc "cd ~ && $1"; }
 [[ $ADMIN != root ]] || { echo "Run as your admin user, not root (it uses sudo)." >&2; exit 1; }
 [[ $ADMIN != "$LAB_USER" ]] || { echo "Run as your admin user, not the lab user." >&2; exit 1; }
 sudo -v
+
+# ------------------------------------------------------------------ options menu
+if ((${#ARGS[@]} == 0)) && [[ -t 0 && -t 1 ]] && command -v whiptail >/dev/null; then
+  shopt -s nullglob
+  UPLINK=$(ip -o -4 route show default | awk '!n {print $5; n = 1}')
+  HAS_WIFI=OFF
+  for d in /sys/class/net/*/wireless; do
+    [[ $(basename "$(dirname "$d")") == "$UPLINK" ]] || HAS_WIFI=ON
+  done
+  shopt -u nullglob
+  FREE_GB=$(sudo vgs --noheadings --units g --nosuffix -o vg_free 2>/dev/null | awk '{s += $1} END {printf "%d", s}' || true)
+  HAS_FREE=OFF
+  ((${FREE_GB:-0} < 2)) || HAS_FREE=ON
+  if ! PICKED=$(whiptail --title "Mobile test lab" --checklist \
+      "This installs the lab on this machine (10-20 minutes).\n\nChoose extras with Space, then press Enter:" 17 76 4 \
+      disk "Use the whole disk (${FREE_GB:-0} GB is unused)" "$HAS_FREE" \
+      tailscale "Reach the box from anywhere (free Tailscale account)" ON \
+      wifi "Wi-Fi access point for the phones (USB adapter)" "$HAS_WIFI" \
+      http "Let apps connect by URL (over Tailscale only)" OFF \
+      3>&1 1>&2 2>&3); then
+    echo "Cancelled. Nothing was changed."
+    exit 0
+  fi
+  [[ $PICKED != *disk* ]] || WANT_RESIZE=1
+  [[ $PICKED != *tailscale* ]] || WANT_TAILSCALE=1
+  [[ $PICKED != *wifi* ]] || WANT_AP=1
+  [[ $PICKED != *http* ]] || { WANT_HTTP=1; WANT_TAILSCALE=1; }
+fi
 
 # ------------------------------------------------------------------ checks
 step "Checking the system"
@@ -102,7 +134,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
   git curl wget unzip jq tmux htop build-essential usbutils net-tools ufw \
   python3-venv python3-pip pipx \
   usbmuxd libimobiledevice-utils ideviceinstaller \
-  tshark uhubctl >/dev/null
+  tshark uhubctl qrencode whiptail >/dev/null
 note "done"
 
 step "Keeping the box awake"
@@ -134,7 +166,10 @@ fi
 
 # ------------------------------------------------------------------ Android
 step "Android tools"
-if [[ $(uname -m) == x86_64 ]]; then
+# Kept as is on a rerun: phone-screen needs the same adb version on the Mac.
+if ((!WANT_UPGRADE)) && command -v adb >/dev/null && command -v fastboot >/dev/null; then
+  :
+elif [[ $(uname -m) == x86_64 ]]; then
   TMP=$(mktemp -d)
   wget -q -O "$TMP/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
   sudo rm -rf /opt/platform-tools
@@ -185,6 +220,11 @@ step "Lab scripts"
 sudo install -m 755 "$REPO/scripts/phonectl" /usr/local/bin/phonectl
 sudo install -m 755 "$REPO/scripts/capturectl" /usr/local/bin/capturectl
 sudo install -m 755 "$REPO/scripts/build-android-tcpdump.sh" /usr/local/bin/build-android-tcpdump
+sudo install -m 755 "$REPO/scripts/lab-setup" /usr/local/bin/lab-setup
+# lab-setup runs these as root later, so it uses root-owned copies
+sudo install -d -m 755 /usr/local/share/mobile-test-lab
+sudo install -m 755 "$REPO/scripts/setup-wifi-ap.sh" "$REPO/scripts/lab-ap-ctl" /usr/local/share/mobile-test-lab/
+echo "LAB_USER=$LAB_USER" | sudo tee /etc/default/mobile-test-lab >/dev/null
 echo "$LAB_USER ALL=(root) NOPASSWD: /usr/sbin/uhubctl" | sudo tee /etc/sudoers.d/lab-uhubctl >/dev/null
 sudo chmod 440 /etc/sudoers.d/lab-uhubctl
 sudo visudo -cf /etc/sudoers.d/lab-uhubctl >/dev/null
@@ -193,7 +233,7 @@ if [[ -f /etc/apparmor.d/tshark ]]; then
   sudo apparmor_parser -r /etc/apparmor.d/tshark
   note "tshark AppArmor exception for ~/lab"
 fi
-note "phonectl, capturectl, build-android-tcpdump"
+note "lab-setup, phonectl, capturectl, build-android-tcpdump"
 
 step "Lab MCP server"
 sudo install -d -m 755 /opt/lab-mcp
@@ -235,7 +275,7 @@ fi
 note "$(as_lab 'claude --version' 2>/dev/null || echo 'installed')"
 sed "s/@LAB_USER@/$LAB_USER/g" "$REPO/system/claude-rc.service" | sudo tee /etc/systemd/system/claude-rc.service >/dev/null
 sudo systemctl daemon-reload
-note "claude-rc.service installed (enabled after you sign in - see checklist)"
+note "claude-rc.service installed (lab-setup turns it on after you sign in)"
 
 # ------------------------------------------------------------------ network
 if ((WANT_TAILSCALE)); then
@@ -284,26 +324,15 @@ if ((WANT_AP)); then
   sudo bash "$REPO/scripts/setup-wifi-ap.sh" --lab-user "$LAB_USER"
 fi
 
-# ------------------------------------------------------------------ checklist
-RC_ENABLED=$(systemctl is-enabled claude-rc 2>/dev/null || true)
+# ------------------------------------------------------------------ what's next
 cat <<EOF
 
-$(printf '\033[1m')Done. Remaining steps (by hand):$(printf '\033[0m')
+$(printf '\033[1m')The automated part is done.$(printf '\033[0m')
 
-1. Sign in to Claude Code and approve Remote Control (one time):
-     sudo -iu $LAB_USER
-     cd ~/lab && claude            # /login, trust the folder, then /exit
-     claude remote-control         # answer y, choose worktree mode, Ctrl+C
-     exit
-$( [[ $RC_ENABLED == enabled ]] && echo "   (claude-rc is already enabled)" || echo "     sudo systemctl enable --now claude-rc" )
+Next, run:
 
-2. Phones: see docs/phone-setup.md
-   - Android: USB debugging, then 'sudo -iu $LAB_USER adb devices' and approve
-   - iPhone: 'sudo -iu $LAB_USER idevicepair pair', Developer Mode,
-     then 'sudo -iu $LAB_USER pymobiledevice3 mounter auto-mount'
-   - Fill in ~/lab/devices.conf and ~/lab/capture.conf (as $LAB_USER)
-   - WireGuard + mitmproxy CA on each phone (docs/phone-setup.md)
+  lab-setup
 
-3. Your Mac: see docs/mac-setup.md (SSH config, phone-screen, LM Studio)
-
+It walks you through the rest: signing in to Claude, adding your phones, and
+checking that captures work. Stop whenever you like; it picks up where you left off.
 EOF

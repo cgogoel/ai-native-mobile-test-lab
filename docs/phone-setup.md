@@ -1,5 +1,11 @@
 # Phone setup
 
+**Start with `lab-setup`** (as your admin user). It finds the phone, joins it to the
+lab Wi-Fi, gives it a fixed address, writes the config files, helps with the
+certificate, and checks that HTTPS is decrypted. This page covers what it
+leaves out (rooting, frida-server, tcpdump, WebDriverAgent) and the manual
+version of the rest.
+
 Run these on the box. "As the lab user" means in a shell opened with
 `sudo -iu claude` (or your `--lab-user`). Open that shell first and paste
 commands into it: `sudo -iu claude <command>` mangles empty arguments and
@@ -117,8 +123,19 @@ lab-mcp starts WDA by itself when a tool needs it. On iPhone, `ui_tree`,
 Safari's history, website data and tabs through Settings before a baseline.
 
 **Signing expires** after 7 days with a free Apple ID (1 year with a paid
-developer account). When WDA stops launching, plug the iPhone into the Mac
-and rerun step 3.
+developer account). `client/wda-resign` renews it from the Mac while the
+iPhone stays plugged into the box:
+
+```bash
+sudo install -m 755 client/wda-resign /usr/local/bin/wda-resign
+wda-resign              # renew now
+wda-resign --schedule   # check daily, renew when under 3 days are left
+wda-resign --status
+```
+
+It rebuilds and signs WDA with your Xcode account, and the box installs it over
+USB. The Mac has to be on, logged in and able to reach the box at some point in
+the last 3 days. If it can't renew, plug the iPhone into the Mac and rerun step 3.
 
 ## Traffic capture
 

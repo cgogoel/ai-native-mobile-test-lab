@@ -51,10 +51,12 @@ if [[ -z $MAC ]]; then
   if [[ -e /sys/class/net/$IFACE ]]; then
     MAC=$(cat /sys/class/net/$IFACE/address)
   else
-    # First wireless interface
+    # First wireless interface that isn't the box's own internet connection
+    UPLINK=$(ip -o -4 route show default | awk '!n {print $5; n = 1}')
     shopt -s nullglob
     for d in /sys/class/net/*/wireless; do
       n=$(basename "$(dirname "$d")")
+      [[ $n != "$UPLINK" ]] || continue
       MAC=$(cat "/sys/class/net/$n/address"); break
     done
   fi

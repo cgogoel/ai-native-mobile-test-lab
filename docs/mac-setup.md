@@ -85,6 +85,6 @@ your tailnet.
 
 ## Claude from your phone
 
-After the Remote Control sign-in step in the bootstrap checklist, open the
+After the Claude step in `lab-setup`, open the
 Claude app or claude.ai/code and pick the box's environment. Each session
 gets its own copy of `~/lab`, with the lab tools and `CLAUDE.md`.
