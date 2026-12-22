@@ -61,7 +61,7 @@ Hardware: any small x86_64 or arm64 box (built on a Dell OptiPlex 3060 Micro,
    ([docs/mac-setup.md](docs/mac-setup.md)).
 
 bootstrap.sh is safe to re-run. Options: `--lab-user NAME`, `--tailscale`,
-`--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`, `--wifi-ap`
+`--http` (MCP over HTTP on the Tailscale IP), `--resize-disk`, `--upgrade-tools`, `--wifi-ap`
 (isolated access point for the phones; needs a USB Wi-Fi adapter with AP
 mode, e.g. ALFA AWUS036ACM).
 
@@ -101,7 +101,8 @@ local models handle far more reliably than long tool chains).
 
 ## Safety model
 
-- Agents run as an unprivileged `claude` user with no sudo.
+- Agents run as an unprivileged `claude` user. Its only sudo rights are
+  `uhubctl` (USB port power) and the access point's `lab-ap-ctl` helper.
 - lab-mcp has **no "run a command" tool**. Its rules are code, not prompts,
   so they hold for any model: only http(s) URLs, phone names from the config,
   file access limited to the captures folder, no resetting lab tooling or

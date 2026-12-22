@@ -13,6 +13,8 @@
 #                     (Ubuntu's installer often leaves most of it unused)
 #   --wifi-ap         turn a USB Wi-Fi adapter into an isolated access point for
 #                     the phones (full PCAP for any phone, no VPN on the phone)
+#   --upgrade-tools   upgrade Frida, objection, mitmproxy and pymobiledevice3 if
+#                     already installed (then push a matching frida-server)
 #
 # Some steps can't be automated: signing in to Claude, approving Remote
 # Control, phone setup (USB debugging, root, trust prompts, CA install).
@@ -26,7 +28,9 @@ WANT_TAILSCALE=0
 WANT_HTTP=0
 WANT_RESIZE=0
 WANT_AP=0
+WANT_UPGRADE=0
 MCP_PORT=8765
+ARGS=("$@")
 
 while (($#)); do
   case $1 in
@@ -35,6 +39,7 @@ while (($#)); do
     --http) WANT_HTTP=1 ;;
     --resize-disk) WANT_RESIZE=1 ;;
     --wifi-ap) WANT_AP=1 ;;
+    --upgrade-tools) WANT_UPGRADE=1 ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
@@ -48,14 +53,15 @@ if [[ ! -f $REPO/mcp/server.py ]]; then
   command -v git >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq git; }
   CLONE="$HOME/ai-native-mobile-test-lab"
   [[ -d $CLONE/.git ]] || git clone "$REPO_URL" "$CLONE"
-  exec bash "$CLONE/bootstrap.sh" "$@"
+  exec bash "$CLONE/bootstrap.sh" ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 ADMIN=$(id -un)
 LAB_HOME="/home/$LAB_USER"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
-as_lab() { sudo -u "$LAB_USER" -H bash -lc "$1"; }
+# From the lab user's home: it can't read yours, which is where this script runs.
+as_lab() { sudo -u "$LAB_USER" -H bash -lc "cd ~ && $1"; }
 
 [[ $ADMIN != root ]] || { echo "Run as your admin user, not root (it uses sudo)." >&2; exit 1; }
 [[ $ADMIN != "$LAB_USER" ]] || { echo "Run as your admin user, not the lab user." >&2; exit 1; }
@@ -128,30 +134,47 @@ fi
 
 # ------------------------------------------------------------------ Android
 step "Android tools"
-TMP=$(mktemp -d)
-wget -q -O "$TMP/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
-sudo rm -rf /opt/platform-tools
-sudo unzip -q -o "$TMP/pt.zip" -d /opt
-sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb
-sudo ln -sf /opt/platform-tools/fastboot /usr/local/bin/fastboot
-rm -rf "$TMP"
+if [[ $(uname -m) == x86_64 ]]; then
+  TMP=$(mktemp -d)
+  wget -q -O "$TMP/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
+  sudo rm -rf /opt/platform-tools
+  sudo unzip -q -o "$TMP/pt.zip" -d /opt
+  sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb
+  sudo ln -sf /opt/platform-tools/fastboot /usr/local/bin/fastboot
+  rm -rf "$TMP"
+else
+  # Google only publishes x86_64 builds for Linux; use Ubuntu's on ARM.
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq adb fastboot >/dev/null
+  note "using Ubuntu's adb (Google has no ARM Linux build); phone-screen needs the same version on the Mac"
+fi
 sudo install -m 644 "$REPO/system/51-android-lab.rules" /etc/udev/rules.d/51-android-lab.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
-note "$(adb version | head -1)"
+note "$(adb version | sed -n '1p')"
 
 # ------------------------------------------------------------------ Python tools
 step "Frida, objection, mitmproxy, pymobiledevice3 (for $LAB_USER)"
-as_lab 'command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null'
-for t in frida-tools objection mitmproxy pymobiledevice3; do
-  as_lab "uv tool install -q --upgrade $t"
+# uv comes from PyPI, in its own root-owned environment. The tools are pinned to a
+# uv-managed Python 3.13: pymobiledevice3's dependencies don't resolve on the 3.14
+# that Ubuntu 26.04 ships.
+TOOL_PY=3.13
+[[ -x /opt/lab-uv/bin/python ]] || sudo python3 -m venv /opt/lab-uv
+sudo /opt/lab-uv/bin/pip install -q --upgrade pip uv
+sudo ln -sf /opt/lab-uv/bin/uv /usr/local/bin/uv
+for t in frida-tools:frida objection:objection mitmproxy:mitmdump pymobiledevice3:pymobiledevice3; do
+  pkg=${t%%:*}; cmd=${t##*:}
+  if ((WANT_UPGRADE)) || ! sudo test -x "$LAB_HOME/.local/bin/$cmd"; then
+    note "installing $pkg"
+    as_lab "/usr/local/bin/uv tool install -q --upgrade --python $TOOL_PY $pkg"
+  fi
 done
-note "frida $(as_lab 'frida --version')"
+note "frida $(as_lab 'frida --version') (frida-server on the phone must be the same version)"
 
 step "iOS developer tunnel (root service)"
 # A separate root-owned copy, so root never runs code the lab user can modify.
-[[ -x /opt/pymobiledevice3/bin/python ]] || sudo python3 -m venv /opt/pymobiledevice3
-sudo /opt/pymobiledevice3/bin/pip install -q --upgrade pip pymobiledevice3
-sudo ln -sf /opt/pymobiledevice3/bin/pymobiledevice3 /usr/local/sbin/pymobiledevice3
+if ((WANT_UPGRADE)) || ! sudo test -x /usr/local/sbin/pymobiledevice3; then
+  sudo env UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/sbin UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    /usr/local/bin/uv tool install -q --upgrade --python "$TOOL_PY" pymobiledevice3
+fi
 sudo install -m 644 "$REPO/system/ios-tunneld.service" /etc/systemd/system/ios-tunneld.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now ios-tunneld >/dev/null 2>&1
@@ -226,7 +249,10 @@ fi
 
 step "Firewall"
 sudo ufw allow OpenSSH >/dev/null
-LAN=$(ip -o -f inet route show scope link | awk '$3 !~ /^(tailscale|docker|br-|veth|lo)/ {print $1; exit}')
+# The network of the default route's interface (not the lab AP's or a phone's USB link)
+WAN_IF=$(ip -o -4 route show default | awk '!found {print $5; found = 1}')
+LAN=""
+[[ -z $WAN_IF ]] || LAN=$(ip -o -4 route show dev "$WAN_IF" scope link | awk '$1 ~ /\// && !found {print $1; found = 1}')
 if [[ -n $LAN ]]; then
   sudo ufw allow from "$LAN" to any port 51820:51829 proto udp >/dev/null
   note "WireGuard capture ports 51820-51829/udp open to $LAN"
