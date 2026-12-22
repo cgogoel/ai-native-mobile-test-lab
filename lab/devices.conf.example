@@ -1,9 +1,9 @@
-# Lab phones for phonectl. Copy to ~/lab/devices.conf (as the claude user).
+# Lab phones for phonectl. lab-setup fills this in; you can also edit it by hand.
 # Columns: name  serial  hub-location  hub-port
 #   serial:        from `adb devices`
 #   hub-location:  from `phonectl hubs` (e.g. 1-1.2), or - if none
 #   hub-port:      port number on that hub, or - if none
 # With "- -" the phone can only be soft-stopped (parked in airplane mode).
 
-pixel    REPLACE_WITH_ANDROID_SERIAL   -   -
+# pixel    REPLACE_WITH_ANDROID_SERIAL   -   -
 # razr   REPLACE_WITH_SECOND_SERIAL    -   -

@@ -1,4 +1,4 @@
-# Phones for capturectl. bootstrap.sh copies this to ~/lab/capture.conf.
+# Phones for capturectl. lab-setup fills this in; you can also edit it by hand.
 # Columns: name  type  serial-or-udid  wireguard-port  android-tunnel-name
 #   type:                android or ios
 #   serial-or-udid:      `adb devices` serial, or the iPhone UDID (`idevice_id -l`)
@@ -12,7 +12,7 @@
 #                        and typing (e.g. com.you.WebDriverAgentRunner.xctrunner)
 # Use the same names as in devices.conf.
 
-pixel    android  REPLACE_WITH_ANDROID_SERIAL  51820  REPLACE_WITH_TUNNEL_NAME
-iphone   ios      REPLACE_WITH_IPHONE_UDID     ap:10.77.0.13  com.you.WebDriverAgentRunner.xctrunner
+# pixel    android  REPLACE_WITH_ANDROID_SERIAL  51820  REPLACE_WITH_TUNNEL_NAME
+# iphone   ios      REPLACE_WITH_IPHONE_UDID     ap:10.77.0.13  com.you.WebDriverAgentRunner.xctrunner
 # Access-point mode example:
 # razr   android  REPLACE_WITH_SERIAL          ap:10.77.0.11  -
