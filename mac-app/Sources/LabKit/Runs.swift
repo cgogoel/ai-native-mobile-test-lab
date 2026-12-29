@@ -72,6 +72,7 @@ public struct RunSetup: Codable, Equatable, Sendable {
     public var recordScreen = false, resetApp = false, turnOffAfter = false, uninstallAfter = false
     /// Missing from tests made before there was one.
     public var alter: Bool?
+    public var skill: UUID?, skillName: String?
     public init() {}
 }
 

@@ -42,13 +42,14 @@ struct NewTestView: View {
         if d.kind == .validation, model.bench.on.isEmpty { return "Import a report and turn on the findings to test." }
         if let r = driver {
             if case .unavailable(let s) = model.driverStates[r.id] ?? .unknown { return "\(r.name): \(s)" }
-            if d.kind == .capture, d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Say what \(r.name) should do." }
+            if d.kind == .capture, d.skill == nil, d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Say what \(r.name) should do, or choose a skill." }
         }
         return nil
     }
     private func start() {
         var s = model.draft
         s.driver = driver
+        s.skill = driver == nil ? nil : model.skill(s.skill?.id)   // as it is now, not as it was when chosen
         if s.kind == .validation { s.findings = model.bench.chosen; s.reports = model.bench.reports; s.before = model.bench.log }
         if s.app.isEmpty { s.resetApp = false; s.uninstallAfter = false; s.alter = false }
         if let r = model.launch(s) { nav.run = r.id; nav.page = .running }
@@ -78,6 +79,7 @@ struct TestSettings: View {
                     Text("Me").tag(UUID?.none)
                     ForEach(model.drivers) { d in Text(name(d)).tag(UUID?.some(d.id)) }
                 }
+                if driver != nil, !model.skills.filter(\.forTests).isEmpty { SkillPicker(skill: $model.draft.skill, forPaths: false) }
             }
             Section("App") {
                 TextField("App ID", text: $model.draft.app, prompt: Text("com.example.app"))
@@ -146,7 +148,7 @@ struct CapturePanel: View {
         @Bindable var model = model
         VStack(alignment: .leading, spacing: 14) {
             if let d = driver {
-                Text("What should \(d.name) do?").font(.title3).bold()
+                Text(model.draft.skill.map { "Anything to add to \"\($0.name)\"?" } ?? "What should \(d.name) do?").font(.title3).bold()
                 TextEditor(text: $model.draft.prompt).font(.body).padding(8)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.card)).overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25)))
                 Text("Say which screens to visit and what to look out for. It won't sign in, buy or send anything unless you give that exact step.").font(.callout).foregroundStyle(.secondary)

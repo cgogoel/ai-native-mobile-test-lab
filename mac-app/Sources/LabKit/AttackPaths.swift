@@ -412,7 +412,7 @@ enum PathChecks {
         if has(rn, "socket", "push channel", "push-channel"), has(t, "cleartext", "plain", "unencrypted") { return .rawSocket }
         if has(rn, "cleartext", "over http", "plain http") { return .cleartext }
         if has(n, "dex", "librar", "plugin", "code update", "code loading") || all(r, "load", "librar") || all(r, "class", "loader") || all(r, "load", "code") { return has(t, "download", "update", "replies", "remote") && has(t, "har ", "http", "reply") ? .codeDownload : .codeLoaded }
-        if has(n, "bridge") || all(rn, "javascript", "interface") || all(rn, "native", "javascript") || all(rn, "native", "webview") { return .bridge }
+        if has(rn, "bridge") || all(rn, "javascript", "interface") || all(rn, "native", "javascript") || all(rn, "native", "webview") { return .bridge }
         if has(n, "file access", "document") || all(r, "webview", "file") { return .testDocument }
         if all(rn, "hard", "coded", "key") || all(rn, "hardcoded", "iv") || has(n, "constant key") { return .weakCrypto }
         if has(n, "://", "dispatcher", "deep link", "link handler") || all(r, "deep", "link") || all(r, "webview", "script") { return .deepLink }

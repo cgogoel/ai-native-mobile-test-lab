@@ -32,6 +32,7 @@ public final class DemoTransport: Transport, @unchecked Sendable {
     }
     public func send(_ file: URL, to command: String, as user: BoxUser) async -> CommandResult {
         world.with { $0.log.append("send:" + file.lastPathComponent) }
+        if command.contains("lab/files") { return CommandResult(status: 0, data: Data("0123456789abcdef.\(file.pathExtension)\n".utf8)) }
         return CommandResult(status: 0, data: Data("Success".utf8))
     }
     public func terminalCommand(_ command: String, as user: BoxUser) -> String { "echo 'Simulated box: nothing to do here.'" }
@@ -47,6 +48,11 @@ public final class DemoTransport: Transport, @unchecked Sendable {
         if command.contains("claude -p") {
             let ch = DemoChannel(nil), tools = command.contains("--allowedTools")
             let sorting = command.contains("You sort mobile app scanner findings")
+            if command.contains("You write attack paths for a mobile app") {
+                let n = world.with { $0.log.filter { $0.contains("You write attack paths for a mobile app") }.count }
+                Task { try? await Task.sleep(nanoseconds: delay); ch.emit(JSONValue.object(["type": .string("result"), "subtype": .string("success"), "is_error": .bool(false), "result": .string(n == 1 ? "Here it is: {\"paths\":[]}" : Self.paths)]).line); ch.finish() }
+                return ch
+            }
             Task { if sorting { await sort(ch) } else { await claude(tools, ch) } }
             return ch
         }
@@ -57,12 +63,22 @@ public final class DemoTransport: Transport, @unchecked Sendable {
     static let handoffs = JSONValue.parse(#"{"handoffs":{"downloaded_code":[{"host":"cdn.ads.example.net","from":"cdn.ads.example.net/sdk/update.jar","kind":"Android code","plain_http":false,"named_by":{"from":"update.ads.example.net/check","host":"update.ads.example.net","plain_http":false,"gives_its_hash":true}}],"http_addresses":[{"from":"dns.shop.example.com/get","host":"dns.shop.example.com","addresses":2,"used_for":[{"host":"api.shop.example.com","also_in_dns":false}]}]},"loaded_code":[{"path":"/data/user/0/com.example.shop/app_ads/update.jar","kind":"Android code","downloaded_from":"cdn.ads.example.net/sdk/update.jar","seen_in":"loaded/02-loaded.json"}],"long_connections":[{"kind":"tcp","host":"push.shop.example.com:80","encrypted":false,"readable":true,"sent":4,"received":9}]}"#)!
     static let info = JSONValue.parse(#"{"version":"1.0","target_sdk":34,"debuggable":false,"allow_backup":true,"exposed":[{"kind":"activity","name":"com.x.Share","permission":null},{"kind":"service","name":"com.x.SyncService","permission":"com.x.SYNC"},{"kind":"receiver","name":"com.x.ResetReceiver","permission":null},{"kind":"provider","name":"com.x.Accounts","authority":"com.x.accounts","permission":null}],"not_exposed":["com.x.PrivateActivity"]}"#)!
 
+    static let paths = #"""
+    {"title":"Example Shop","app":"com.example.shop","version":"1.0","attackers":[{"id":"net","name":"Someone on the same network"},{"id":"app","name":"Another app (no permissions)"}],
+     "weaknesses":[{"id":"w1","name":"Help page over HTTP","area":"Network","kind":"cleartext traffic","place":"com.example.shop.Page.open","what":"The help page is loaded without encryption.","evidence":["http://help.shop.example.com/a"],"severity":"high","gives":"Choice of the page"},
+      {"id":"w2","name":"Page | functions","area":"App","kind":"WebView bridge","place":"com.example.shop.Page.open","what":"Any page reaches native functions.","evidence":["WebView.addJavascriptInterface"],"severity":"medium","gives":"Calls into the app"},
+      {"id":"w3","name":"Invented loader","area":"App","kind":"dynamic code loading","place":"com.nowhere.Loader.run","what":"Made up.","evidence":["com.nowhere.Loader"],"severity":"high","gives":"Code"}],
+     "goals":[{"id":"g1","name":"Calls into the app from a page"}],
+     "paths":[{"title":"Changed help page to app functions","goal":"g1","impact":"High","feasibility":"Same network","needs":"Help opened once","result":"A page calls the app","ways":[["net","w1","w2"],["app","w3"]],
+       "steps":[{"step":"Changed page to script","verify":"The page is replaced","evidence":"Traffic","holds":"It opens","stopped":"It is refused"}]}]}
+    """#
+
     // MARK: lab-mcp
     private func mcp(_ line: String, _ out: (String) -> Void) async {
         guard let j = JSONValue.parse(line), let id = j["id"] else { return }
         func reply(_ v: JSONValue) { out(JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": v]).line) }
         switch j["method"]?.string {
-        case "tools/list": reply(.object(["tools": .array(["ui_tree", "tap_text", "probe_app", "check_phone", "uninstall_app", "ensure_app", "app_facts", "probe_redirect", "loaded_code", "alter_replies", "start_trace", "plant_entries"].map { .object(["name": .string($0), "description": .string("demo")]) }
+        case "tools/list": reply(.object(["tools": .array(["ui_tree", "tap_text", "probe_app", "check_phone", "uninstall_app", "ensure_app", "app_facts", "probe_redirect", "loaded_code", "alter_replies", "start_trace", "plant_entries", "app_file_overview"].map { .object(["name": .string($0), "description": .string("demo")]) }
             + [.object(["name": .string("start_capture"), "inputSchema": .object(["properties": .object(["record_screen": .object([:])])])])])]))
         case "tools/call":
             let n = j["params"]?["name"]?.string ?? "", a = j["params"]?["arguments"] ?? .null
@@ -118,6 +134,8 @@ public final class DemoTransport: Transport, @unchecked Sendable {
                 let f = "20261222-120000-\(p)-\(a["label"]?.string ?? "x")"; w.capturing[p] = f
                 return (.string("capturing into /home/claude/lab/captures/\(f)."), false)
             case "stop_capture": return (.object(["run": w.capturing.removeValue(forKey: p).map { .string($0) } ?? .null, "log": .string("stopped")]), false)
+            case "app_file_overview":
+                return (JSONValue.parse(#"{"package":"com.example.shop","facts":{"version":"1.0"},"exposed":[{"kind":"activity","name":"com.example.shop.Links","links":["shop://"]}],"code":{"web views":{"places":1,"first":{"com.example.shop.Page.open":["WebView.addJavascriptInterface"]}}},"addresses":["http://help.shop.example.com/a"]}"#)!, false)
             case "analyse_run":
                 var j = JSONValue.parse(#"{"requests":18,"hosts_total":4,"hosts":[{"host":"api.example.com","requests":9},{"host":"cdn.example.net","requests":5}],"background_hosts":[{"host":"play.googleapis.com","requests":3}],"plain_http":{"count":1,"examples":["ads.example.org/pixel"]},"tls_failures":{"client":[["pinned.example.com",2]],"server":[]},"notes":["Simulated."]}"#)!.object!
                 j.merge(Self.handoffs.object!) { _, b in b }

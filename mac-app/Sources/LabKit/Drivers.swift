@@ -41,6 +41,9 @@ public enum AgentRules {
     /// Only for a test that has "Change replies and craft input" turned on.
     public static let crafting: Set<String> = ["alter_replies", "test_page", "plant_file", "probe_document"]
 
+    /// For reading an app file, which a test on a phone doesn't need.
+    public static let reading: Set<String> = ["app_file_overview", "app_file_code", "app_file_search", "app_file_read"]
+
     public static func system(phone: String, app: String) -> String {
         """
         You are driving a mobile app test on the phone "\(phone)"\(app.isEmpty ? "" : " for the app \(app)"). \
@@ -68,7 +71,7 @@ public struct AgentRunner: Sendable {
     public var tools: LabTools
     public var apiKey: String?
     public var maxTurns = 60
-    public var blocked = AgentRules.managedByApp.union(AgentRules.crafting)
+    public var blocked = AgentRules.managedByApp.union(AgentRules.crafting).union(AgentRules.reading)
     public init(driver: Driver, transport: Transport, tools: LabTools, apiKey: String? = nil) {
         self.driver = driver; self.transport = transport; self.tools = tools; self.apiKey = apiKey
     }
@@ -93,7 +96,7 @@ public struct AgentRunner: Sendable {
     // MARK: Claude, through Claude Code on the box
 
     /// Built-in tools (shell, files, web) are off: it can only do what lab-mcp allows.
-    static func claudeCommand(system: String, useTools: Bool, maxTurns: Int, blocked: Set<String> = AgentRules.managedByApp.union(AgentRules.crafting)) -> String {
+    static func claudeCommand(system: String, useTools: Bool, maxTurns: Int, blocked: Set<String> = AgentRules.managedByApp.union(AgentRules.crafting).union(AgentRules.reading)) -> String {
         let mcp = useTools ? #"{"mcpServers":{"lab":{"command":"/usr/local/bin/lab-mcp"}}}"# : #"{"mcpServers":{}}"#
         var a = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence",
                  "--max-turns", String(maxTurns), "--strict-mcp-config", "--mcp-config", mcp, "--tools", "",

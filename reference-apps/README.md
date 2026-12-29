@@ -64,6 +64,10 @@ adb install reference-apps/android/out/marlpost.apk
 bash reference-apps/ios/build.sh YOUR_TEAM_ID your.own.bundle.id
 ```
 
+The team ID is under Membership details at developer.apple.com/account, or, for a free account, the `OU` value of
+`security find-certificate -a -c "Apple Development" -p | openssl x509 -noout -subject`. That build installs only on
+iPhones registered with your team. For a scanner that signs apps for its own phones, use `build.sh unsigned`.
+
 **4.** Give the `.apk` or `.ipa` to a scanner or a model, without this folder. Bring its attack path report into
 the Mac app's Attack Paths page, test it, and see which of its routes hold.
 

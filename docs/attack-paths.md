@@ -14,6 +14,24 @@ leads to the next. The Mac app's Attack Paths page tests both, and shows which p
    box still has, without using the phone.
 4. Run the test, then go back. The page uses the results of every test you've run of that report.
 
+## Have a model write them
+
+**Generate…** makes a report from scan files, an app file (`.apk`, `.ipa` or a split package), or both.
+
+1. Add the files. Scan files can be SARIF, MobSF, HAR, a CycloneDX SBOM, or another tool's JSON or CSV. They're
+   shortened first: every kind of issue with some of its places, and from recorded traffic only hosts and paths.
+2. Choose a skill, type what to look for, or both. Skills are kept on the Skills page.
+3. Choose a model, and press **Generate**. The result opens like any other report, and every path starts untested.
+
+An app file goes to the box, which only reads it. For Android the model can look at any class's code, as Android's
+own instructions, and search it. For an iPhone app it sees settings, names and text, but not the code, so add a scan file if you have one.
+
+The model fills in a fixed shape and Test Lab draws the graph, so any skill works, whatever format it was written for.
+Evidence is looked up in what the model was given. Weaknesses whose evidence isn't there are named in the notes: check
+those first, because models make things up. **Save a Copy to Downloads** gives you the report's files.
+
+What the model reads goes to that model. With Claude that's Anthropic; with a local model it stays on your machines.
+
 ## What the graph shows
 
 | | Meaning |

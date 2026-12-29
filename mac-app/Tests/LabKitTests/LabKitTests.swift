@@ -304,6 +304,113 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(d.log.filter { $0 == "tool:start_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:stop_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:start_trace" }.count, 1)
         XCTAssertEqual(r.outcomes.first { $0.id == "a" }?.verdict, .partial); XCTAssertTrue(m.store.fileList(r).contains { $0.lastPathComponent == "untrusted.json" })
     }
+    // MARK: Skills, local models, generated paths
+
+    func testSkills() async throws {
+        let s = try Skill.read("---\nname: triage\ndescription: >\n  Finds paths\n  in scans\n---\n# Title\nDo it.", fileName: "SKILL.md")
+        XCTAssertEqual(s.name, "triage"); XCTAssertEqual(s.about, "Finds paths in scans"); XCTAssertEqual(s.text, "# Title\nDo it.")
+        XCTAssertEqual(try Skill.read("# Plain one\nText", fileName: "a.md").name, "Plain one"); XCTAssertThrowsError(try Skill.read("---\nname: x\n---\n", fileName: "a.md"))
+        XCTAssertEqual(try Skill.read(s.markdown, fileName: "x").about, s.about)
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), k = d.appendingPathComponent("my skill")
+        for f in ["references", "scripts"] { try FileManager.default.createDirectory(at: k.appendingPathComponent(f), withIntermediateDirectories: true) }
+        try Data(s.markdown.utf8).write(to: k.appendingPathComponent("SKILL.md")); try Data("more".utf8).write(to: k.appendingPathComponent("references/a.md")); try Data("run".utf8).write(to: k.appendingPathComponent("scripts/x.py"))
+        try Data("secret".utf8).write(to: d.appendingPathComponent("outside.md")); try FileManager.default.createSymbolicLink(at: k.appendingPathComponent("references/link.md"), withDestinationURL: d.appendingPathComponent("outside.md"))
+        let f = try await Skill.open(k)
+        XCTAssertEqual(f.files, [.init(path: "references/a.md", text: "more")]); XCTAssertEqual(f.skipped, ["scripts/x.py"]); XCTAssertTrue(f.block.contains("more")); XCTAssertFalse(f.block.contains("secret"))
+
+        let m = await AppModel(base: d.appendingPathComponent("app"), secrets: Secrets())
+        _ = await m.importSkills([k]); let first = await m.skills[0].id
+        _ = await m.importSkills([k]); let n = await m.skills.count, again = await m.skills[0].id
+        XCTAssertEqual(n, 1); XCTAssertEqual(first, again)
+        let other = await AppModel(base: d.appendingPathComponent("app"), secrets: Secrets()); await other.load()
+        let kept = await other.skills.map(\.name); XCTAssertEqual(kept, ["triage"])
+        await other.remove(other.skills[0]); let gone = await AppModel.readSkills(other.skillFolder); XCTAssertTrue(gone.isEmpty)
+    }
+    @MainActor func testSkillInATest() async throws {
+        let demo = DemoTransport(delay: 0.001), m = AppModel(base: temp(), secrets: Secrets()); await m.connect(using: demo)
+        var s = RunSpec(); s.phone = "pixel"; s.app = "com.example.shop"; s.driver = .claude; s.skill = Skill(name: "Shopper", text: "Visit the basket."); m.save(s.skill!)
+        await m.start(s)
+        let r = try XCTUnwrap(m.active.first)
+        XCTAssertEqual(r.record.setup?.skillName, "Shopper"); XCTAssertTrue(r.transcript.contains { $0.title == "Skill: Shopper" && $0.text.contains("Visit the basket.") })
+        XCTAssertTrue(demo.log.contains { $0.contains("claude -p") && $0.contains("mcp__lab__app_file_overview") })   // kept away from it
+        m.remove(m.skills[0]); let l = await m.rerun(r.record); XCTAssertNil(l); XCTAssertTrue(m.message?.contains("Shopper") == true)
+    }
+    func testAnswerObject() {
+        XCTAssertNotNil(PathWriter.object("Sure {not json} ```json\n{\"a\":\"}\\\"{\",\"paths\":[]}\n```")); XCTAssertNil(PathWriter.object("{\"paths\":[")); XCTAssertNil(PathWriter.object("none"))
+        XCTAssertEqual(PathWriter.places("see com.x.Shop.pay and Pay.java, api.example.com, a word."), ["com.x.Shop.pay", "Pay.java", "api.example.com"])
+    }
+    func testMakePaths() throws {
+        var r = PathRequest(); r.scans = [("scan.json", Data())]
+        let seen = "com.example.shop.Page.open http://help.shop.example.com/a WebView.addJavascriptInterface"
+        let made = try PathWriter.make(DemoTransport.paths, request: r, seen: seen, known: ("com.example.shop", "1.0"), by: "M"), m = made.map
+        XCTAssertEqual(m.app, "com.example.shop"); XCTAssertEqual(m.version, "1.0"); XCTAssertEqual(m.chains.count, 1); XCTAssertEqual(m.routes(m.chains[0]).count, 2)
+        XCTAssertEqual(m.pieces.first { $0.id == "I1" }?.finding.check, .cleartext); XCTAssertEqual(m.pieces.first { $0.id == "I1" }?.finding.hosts, ["help.shop.example.com"]); XCTAssertEqual(m.pieces.first { $0.id == "I2" }?.finding.check, .bridge)
+        XCTAssertEqual(made.notes.count, 1); XCTAssertTrue(made.notes[0].contains("Invented loader")); XCTAssertFalse(made.notes[0].contains("Help page"))
+        // What it writes can be read back like any other report
+        let again = try AttackMap.read(m.files[0].data, fileName: "x.md"); XCTAssertEqual(again.chains, m.chains); XCTAssertEqual(AttackMap.triage(m.files[1].data)?.rows.count, 3)
+        func bad(_ a: String, _ b: String) -> String { do { _ = try PathWriter.make(DemoTransport.paths.replacingOccurrences(of: a, with: b), request: r, seen: seen, known: ("", ""), by: "M"); return "" } catch { return error.localizedDescription } }
+        XCTAssertTrue(bad("[\"net\",\"w1\"", "[\"w1\",\"w2\"").contains("start with an attacker")); XCTAssertTrue(bad("[\"net\",\"w1\"", "[\"net\",\"w9\"").contains("isn't in \"weaknesses\"")); XCTAssertTrue(bad("\"goal\":\"g1\"", "\"goal\":\"g2\"").contains("goal"))
+    }
+    func testDigests() {
+        let har = #"{"log":{"entries":[{"request":{"method":"GET","url":"http://a.example.com/p?token=SECRET","headers":[{"name":"Cookie","value":"SECRET"}]},"response":{"status":200,"content":{"mimeType":"text/html; x"}}}]}}"#
+        let h = ScanDigest.read(Data(har.utf8), name: "x.har", limit: 5000); XCTAssertTrue(h.text.contains("http://a.example.com, 1 requests\n  GET /p 200 text/html")); XCTAssertFalse(h.text.contains("SECRET"))
+        let b = ScanDigest.read(Data(#"{"bomFormat":"CycloneDX","components":[{"name":"okhttp","version":"3.1"}]}"#.utf8), name: "b", limit: 500); XCTAssertEqual(b.text, "- okhttp 3.1")
+        let f = (0..<400).map { Finding(id: "\($0)", title: "Issue \($0 % 50)", detail: "d", severity: $0 % 50 == 7 ? .high : .low, source: "s", locations: ["a/B.java:\($0)"], rule: "r\($0 % 50)") }
+        let t = ScanDigest.findings(f, 20_000); XCTAssertTrue(t.hasPrefix("- [High] Issue 7")); XCTAssertTrue(t.contains("Issue 49")); XCTAssertLessThan(t.count, 21_000)
+        XCTAssertTrue(ScanDigest.read(Data("hello".utf8), name: "x.txt", limit: 100).kind.contains("doesn't know"))
+    }
+    @MainActor func testGenerate() async throws {
+        let demo = DemoTransport(delay: 0.001), m = AppModel(base: temp(), secrets: Secrets()); await m.connect(using: demo)
+        let app = FileManager.default.temporaryDirectory.appendingPathComponent("shop \(UUID().uuidString).apk"); try Data("x".utf8).write(to: app)
+        var r = PathRequest(); XCTAssertNil(m.generate(r, with: .claude)); r.app = app; r.prompt = "Look at the help page."
+        var shown = ""
+        let j = try XCTUnwrap(m.generate(r, with: .claude) { shown = $0 }); await j.task?.value
+        // The simulated model's first answer is unusable, so this also covers asking again
+        XCTAssertEqual(j.state, .done, j.detail); XCTAssertEqual(m.maps.first?.id, shown); XCTAssertEqual(m.maps.first?.chains.count, 1); XCTAssertTrue(j.log.contains { $0.title == "Correction" })
+        let asked = demo.log.filter { $0.contains("claude -p") }; XCTAssertEqual(asked.count, 2)
+        XCTAssertTrue(asked[0].contains("mcp__lab__ui_tree")); XCTAssertFalse(asked[0].contains("mcp__lab__app_file_overview"))   // may only read the app
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        m.export(m.maps[0], to: out); m.export(m.maps[0], to: out); XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 4)
+    }
+    @MainActor func testBotdev() async throws {
+        XCTAssertEqual(LocalServer.sizes(memory: 64 << 30), [16, 24, 32, 48, 64]); XCTAssertEqual(LocalServer.arguments(size: 64, port: 8080), ["run", "64gb"]); XCTAssertEqual(LocalServer.arguments(size: nil, port: 9000, preview: true), ["run", "--port", "9000", "--dry-run"])
+        XCTAssertEqual(LocalServer.plain("a\u{1B}[32mb\u{1B}[0m\n10%\r50%\rdone\n"), "ab\ndone\n")
+        guard FileManager.default.fileExists(atPath: "/usr/bin/python3") else { throw XCTSkip("needs python3") }
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        // Stands in for botdev: a parent that starts its server as a child, like a command that manages a runtime
+        let py = d.appendingPathComponent("serve.py")
+        try Data(#"""
+        import http.server, json, sys
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def say(self, o):
+                b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_GET(self): self.say({"data": [{"id": "big-model"}]})
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"])); self.say({"choices": [{"message": {"content": "", "tool_calls": [{"id": "1", "function": {"name": "press_button", "arguments": "{}"}}]}}]})
+        http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+        """#.utf8).write(to: py)
+        let tool = d.appendingPathComponent("botdev"), port = Int.random(in: 20000..<40000)
+        try Data("#!/bin/bash\ncase \"$*\" in *--dry-run*) echo \"plan $*\";; stop) ;; *16gb*) echo 'not enough memory'; exit 1;; *) echo 'loading weights'; sleep 1; /usr/bin/python3 \(py.path) \(port); esac\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let s = LocalServer(folders: [d.path], settle: 5), base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let m = AppModel(base: base, secrets: Secrets(), localServer: s)
+        XCTAssertTrue(m.drivers.contains(where: \.isBotdev))
+        var b = Driver.botdev; b.baseURL = "http://127.0.0.1:\(port)/v1"; m.save(b, apiKey: nil)
+        var st = await m.check(b); XCTAssertEqual(st, .unavailable("No model is loaded."))
+        let plan = await s.preview(size: 64, b); XCTAssertEqual(plan, "plan run 64gb --port \(port) --dry-run")
+        func until(_ ok: () -> Bool) async { for _ in 0..<150 where !ok() { try? await Task.sleep(nanoseconds: 100_000_000) } }
+        m.loadLocal(size: 16); await until { if case .failed = s.state { return true }; return false }
+        XCTAssertEqual(s.state, .failed("botdev stopped before the model was ready.")); XCTAssertEqual(s.output, "not enough memory")
+        m.loadLocal(size: 64); await until { s.state == .on("big-model") && s.callsTools != nil }
+        XCTAssertEqual(s.state, .on("big-model")); XCTAssertEqual(s.callsTools, true); XCTAssertEqual(m.driverStates[b.id], .ready("big-model")); XCTAssertEqual(m.drivers.first(where: \.isBotdev)?.model, "big-model")
+        let key = await m.apiKey(b); XCTAssertEqual(key, "local")
+        await m.unloadLocal(); XCTAssertEqual(s.state, .off)
+        guard case .failure = await AgentRunner.models(b, apiKey: nil) else { return XCTFail("still serving") }
+        // Removed once, it isn't put back
+        m.remove(b); XCTAssertFalse(AppModel(base: base, secrets: Secrets(), localServer: s).drivers.contains(where: \.isBotdev))
+        st = await AppModel(base: d.appendingPathComponent("n"), secrets: Secrets(), localServer: LocalServer(folders: [])).check(b); XCTAssertEqual(st, .unavailable("Not installed on this Mac."))
+    }
     func testPageObjectsAndRestarts() {
         func f(_ c: Check, _ loc: String, _ code: String = "", watch: String? = nil) -> Finding { var x = Finding(id: "x", title: "t", detail: "", severity: .low, source: "s", hosts: [], check: c); x.locations = [loc]; x.code = code; x.watch = watch; return x }
         func j(_ x: Finding, _ a: String) -> Outcome { Judge.judge(x, analysis: JSONValue.parse(a)!, android: true, box: BoxFeatures(handoffs: true, alter: true, trace: true)) }
@@ -735,7 +842,8 @@ final class LabKitTests: XCTestCase {
     }
     @MainActor func testValidationWithProbes() async throws {
         let d = DemoTransport(delay: 0.01), m = await connected(d)
-        XCTAssertEqual(m.features, BoxFeatures(probe: true, recording: true, settings: true, uninstall: true, facts: true, redirect: true, handoffs: true, alter: true, trace: true, guarded: true))
+        var able = m.features; XCTAssertTrue(able.appFiles); able.appFiles = false
+        XCTAssertEqual(able, BoxFeatures(probe: true, recording: true, settings: true, uninstall: true, facts: true, redirect: true, handoffs: true, alter: true, trace: true, guarded: true))
         func f(_ c: Check, _ t: String) -> Finding { Finding(id: t, title: t, detail: "", severity: .low, source: "s", check: c) }
         var s = RunSpec(); s.kind = .validation; s.phone = "pixel"; s.app = "com.x"; s.driver = .claude; s.recordScreen = true
         s.findings = [f(.exportedComponent, "com.x.Share is exported"), f(.exportedComponent, "com.x.SyncService"), f(.exportedComponent, "com.x.ResetReceiver"), f(.exportedComponent, "com.x.PrivateActivity"),
@@ -878,9 +986,9 @@ final class LabKitTests: XCTestCase {
     @MainActor func testSettingsPersistAndDemoDoesNot() async {
         let base = temp(), a = AppModel(base: base, secrets: Secrets())
         var d = Driver.lmStudio; d.model = "qwen"; a.save(d, apiKey: "")
-        XCTAssertEqual(AppModel(base: base, secrets: Secrets()).drivers.last?.model, "qwen")
+        XCTAssertEqual(AppModel(base: base, secrets: Secrets()).drivers.first { $0.id == d.id }?.model, "qwen")
         await a.connectDemo(); a.remove(.claude)
-        XCTAssertEqual(AppModel(base: base, secrets: Secrets()).drivers.count, 2)
+        XCTAssertEqual(AppModel(base: base, secrets: Secrets()).drivers.count, 3)
     }
 
     // MARK: App facts and rule lists

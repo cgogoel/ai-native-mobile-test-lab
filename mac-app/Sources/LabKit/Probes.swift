@@ -9,6 +9,8 @@ public struct BoxFeatures: Equatable, Sendable {
     public var trace = false
     /// Stops dangerous calls while an app is watched, and can plant made-up personal data.
     public var guarded = false
+    /// Can read an app file that isn't installed.
+    public var appFiles = false
     public init(probe: Bool = false, recording: Bool = false, settings: Bool = false, uninstall: Bool = false, facts: Bool = false, redirect: Bool = false, handoffs: Bool = false, alter: Bool = false, trace: Bool = false, guarded: Bool = false) {
         self.guarded = guarded; self.alter = alter; self.trace = trace; self.handoffs = handoffs; self.facts = facts; self.redirect = redirect
         self.probe = probe; self.recording = recording; self.settings = settings; self.uninstall = uninstall
@@ -20,6 +22,7 @@ public struct BoxFeatures: Equatable, Sendable {
         facts = tools.contains { $0.name == "app_facts" }
         redirect = tools.contains { $0.name == "probe_redirect" }
         guarded = tools.contains { $0.name == "plant_entries" }
+        appFiles = tools.contains { $0.name == "app_file_overview" }
         trace = tools.contains { $0.name == "start_trace" }
         alter = tools.contains { $0.name == "alter_replies" }
         handoffs = tools.contains { $0.name == "loaded_code" }

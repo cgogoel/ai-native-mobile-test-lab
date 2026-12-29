@@ -318,9 +318,11 @@ struct ModelsCard: View {
                     Pill(text: state(d).1, color: state(d).2)
                     if d.kind == .openAICompatible { Button("Edit…") { editing = d }.controlSize(.small) }
                 }
+                if d.isBotdev, !model.isDemo { LocalModelControls() }
             }
             HStack {
                 Button("Add a Model Server…") { editing = Driver(name: "", kind: .openAICompatible, baseURL: "http://localhost:1234/v1") }
+                if !model.drivers.contains(where: \.isBotdev) { Button("Add bot.dev") { model.save(.botdev, apiKey: nil); Task { await model.refreshDrivers() } } }
                 Button("Check Again") { Task { checking = true; await model.refreshDrivers(); checking = false } }.disabled(checking)
                 if checking { ProgressView().controlSize(.small) }
             }
@@ -350,9 +352,10 @@ struct DriverEditor: View {
             TextField("Address", text: $driver.baseURL, prompt: Text("http://localhost:1234/v1"))
             SecureField("API key (if it needs one)", text: $key)
             HStack {
-                if models.isEmpty { TextField("Model", text: $driver.model) }
+                if driver.isBotdev { Text("Uses whichever model is loaded.").foregroundStyle(.secondary) }
+                else if models.isEmpty { TextField("Model", text: $driver.model) }
                 else { Picker("Model", selection: $driver.model) { ForEach(models, id: \.self) { Text($0).tag($0) } } }
-                Button("Find Models") { Task { await find() } }
+                if !driver.isBotdev { Button("Find Models") { Task { await find() } } }
             }
             if !note.isEmpty { Text(note).foregroundStyle(.secondary) }
             Text("Works with LM Studio, Ollama and other servers that speak the OpenAI chat format. Pick a model that supports tool use. What's on the phone's screen is sent to this server.")

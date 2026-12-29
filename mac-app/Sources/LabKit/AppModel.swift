@@ -17,6 +17,8 @@ public struct RunSpec: Sendable {
     public var turnOffAfter = false, uninstallAfter = false
     /// Lets this test change replies to the phone and hand the app crafted files and links.
     public var alter = false
+    /// Instructions the person keeps for reuse.
+    public var skill: Skill?
     /// The model's earlier pass over the findings, kept with the run.
     public var before: [TranscriptItem] = []
     public init() {}
@@ -40,7 +42,11 @@ public struct RunSpec: Sendable {
     func add(_ k: TranscriptItem.Kind, _ title: String = "", _ text: String) { transcript.append(.init(k, title, text)) }
 }
 
-struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
+struct Settings: Codable {
+    var box: BoxConnection?; var drivers: [Driver]
+    /// Built-in models this app has added to the list before, so one that was removed stays away.
+    var offered: [UUID]?
+}
 
 @MainActor @Observable public final class AppModel {
     public enum Link: Equatable, Sendable { case none, connecting, connected, needsInstall, unreachable(String) }
@@ -64,6 +70,10 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
     /// Which check each of your scanner's rules gets. Loaded by the person, and never sent anywhere.
     public private(set) var rules: RuleList?
     public private(set) var runs: [RunRecord] = []
+    /// Instructions kept for reuse in tests and for attack paths.
+    public internal(set) var skills: [Skill] = []
+    /// bot.dev's model on this Mac.
+    public let localServer: LocalServer
     /// Attack path reports, newest first.
     public private(set) var maps: [AttackMap] = []
     /// Tests going on now, and finished ones that haven't been dismissed. One per phone.
@@ -83,16 +93,21 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
     public var adminPassword: String?
     private var tools: LabTools?
     public private(set) var store: RunStore
-    private let base: URL
+    let base: URL
     private let secrets: SecretStore
 
-    public init(base: URL, secrets: SecretStore) {
-        self.base = base; self.secrets = secrets
+    public init(base: URL, secrets: SecretStore, localServer: LocalServer? = nil) {
+        self.base = base; self.secrets = secrets; self.localServer = localServer ?? LocalServer()
         store = RunStore(base.appendingPathComponent("Runs"))
         let s = (try? Data(contentsOf: base.appendingPathComponent("settings.json"))).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) }
         box = s?.box
         drivers = s?.drivers ?? [.claude, .lmStudio]
+        if s?.offered?.contains(Driver.botdev.id) != true, !drivers.contains(where: \.isBotdev) { drivers.append(.botdev) }
         rules = (try? Data(contentsOf: base.appendingPathComponent("rules.json"))).flatMap { try? RuleList.read($0) }
+        self.localServer.changed = { [weak self] in
+            guard let self, !self.isDemo, self.drivers.contains(where: \.isBotdev) else { return }
+            self.driverStates[Driver.botdev.id] = self.localState()
+        }
     }
     public func loadRules(_ u: URL) {
         let access = u.startReading(); defer { if access { u.stopReading() } }
@@ -115,6 +130,9 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
         let folder = pathFolder
         let saved = await offMain { Self.readMaps(folder) }
         maps += saved.filter { m in !maps.contains { $0.id == m.id } }
+        let kept = skillFolder
+        let mine = await offMain { Self.readSkills(kept) }
+        skills += mine.filter { m in !skills.contains { $0.id == m.id } }
         let s = secrets
         let p = await offMain { s.get("box-password") }
         if adminPassword == nil { adminPassword = p }
@@ -138,6 +156,19 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
             try FileManager.default.createDirectory(at: pathFolder, withIntermediateDirectories: true)
             try JSONEncoder().encode(m).write(to: pathFolder.appendingPathComponent(m.id + ".json"), options: .atomic)
         } catch { message = "Couldn't save the attack paths: \(error.localizedDescription)" }
+    }
+    /// The report's own files, so it can be kept or shared.
+    public func export(_ m: AttackMap, to folder: URL? = nil) {
+        guard let d = folder ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
+        do {
+            let names = try m.files.map { f -> String in
+                let base = (f.name as NSString).deletingPathExtension, ext = (f.name as NSString).pathExtension
+                var u = d.appendingPathComponent(f.name), n = 2
+                while FileManager.default.fileExists(atPath: u.path) { u = d.appendingPathComponent("\(base) \(n).\(ext)"); n += 1 }
+                try f.data.write(to: u); return u.lastPathComponent
+            }
+            message = "Saved in Downloads: \(names.joined(separator: ", "))"
+        } catch { message = "Couldn't save the report: \(error.localizedDescription)" }
     }
     public func remove(_ m: AttackMap) {
         maps.removeAll { $0.id == m.id }
@@ -206,7 +237,7 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
     private func saveSettings() {
         guard !isDemo else { return }
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(Settings(box: box, drivers: drivers)).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
+        try? JSONEncoder().encode(Settings(box: box, drivers: drivers, offered: [Driver.botdev.id])).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
     }
 
     // MARK: Connecting
@@ -387,7 +418,7 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
 
     // MARK: Background work
 
-    @discardableResult private func job(_ title: String, window: Bool = false, _ work: @escaping @MainActor (Job) async -> Void) -> Job {
+    @discardableResult func job(_ title: String, window: Bool = false, _ work: @escaping @MainActor (Job) async -> Void) -> Job {
         let j = Job(title, window: window)
         jobs.insert(j, at: 0)
         if jobs.count > 20 { jobs = jobs.enumerated().filter { $0.offset < 20 || $0.element.state == .running }.map(\.element) }
@@ -496,7 +527,28 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
     public func apiKey(_ d: Driver) async -> String? {
         guard d.kind == .openAICompatible else { return nil }
         let s = secrets
-        return await offMain { s.get("driver-\(d.id)") }
+        let k = await offMain { s.get("driver-\(d.id)") }
+        return k ?? (d.isBotdev ? "local" : nil)
+    }
+    public func loadLocal(size: Int?) {
+        guard let d = drivers.first(where: \.isBotdev) else { return }
+        Task { await localServer.load(size: size, d) }
+    }
+    private func localState() -> DriverState {
+        switch localServer.state {
+        case .on(let m):
+            if let i = drivers.firstIndex(where: \.isBotdev), drivers[i].model != m { drivers[i].model = m }
+            return .ready(m)
+        case .loading: return .unavailable("Loading…")
+        case .unloading: return .unavailable("Unloading…")
+        case .notInstalled: return .unavailable("Not installed on this Mac.")
+        default: return .unavailable("No model is loaded.")
+        }
+    }
+    public func unloadLocal() async {
+        guard let d = drivers.first(where: \.isBotdev) else { return }
+        guard !active.contains(where: { $0.phase != .done && $0.record.setup?.driver == d.id }) else { message = "A test is using this model. Stop the test first."; return }
+        await localServer.unload()
     }
 
     public func refreshDrivers() async { for d in drivers { driverStates[d.id] = await check(d) } }
@@ -508,6 +560,10 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
             return r.ok ? .ready("Signed in on the box") : .unavailable("Not signed in on the box. Use Set Up Claude.")
         case .openAICompatible:
             if isDemo { return .unavailable("Not used with the simulated box.") }
+            if d.isBotdev {   // it serves one model at a time, so whichever is loaded is the one
+                await localServer.refresh(d)
+                return localState()
+            }
             switch await AgentRunner.models(d, apiKey: await apiKey(d)) {
             case .failure(let e): return .unavailable(e.message)
             case .success(let m):
@@ -578,6 +634,7 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
         run.record.reports = spec.reports.map(\.name)
         var setup = RunSetup()
         setup.driver = spec.driver?.id; setup.prompt = spec.prompt; setup.recordScreen = spec.recordScreen
+        setup.skill = spec.skill?.id; setup.skillName = spec.driver == nil ? nil : spec.skill?.name
         setup.resetApp = spec.resetApp; setup.turnOffAfter = spec.turnOffAfter; setup.uninstallAfter = spec.uninstallAfter; setup.alter = spec.alter
         run.record.setup = setup
         run.transcript = spec.before
@@ -609,6 +666,8 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
         let store = self.store
         var s = await offMain { store.spec(r) }
         s.driver = r.driver == "You" ? nil : driver(of: r)
+        s.skill = skill(r.setup?.skill)
+        if let gone = r.setup?.skillName, s.skill == nil { message = "The skill \"\(gone)\" was removed, so this test can't be repeated as it was."; return nil }
         if let rules { s.findings = rules.apply(to: s.findings) }
         return launch(s)
     }
@@ -617,6 +676,7 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
         let store = self.store
         draft = await offMain { store.spec(r) }
         draftDriver = r.driver == "You" ? nil : driver(of: r)?.id
+        draft.skill = skill(r.setup?.skill)
     }
 
     private struct Stopped: Error {}
@@ -696,10 +756,12 @@ struct Settings: Codable { var box: BoxConnection?; var drivers: [Driver] }
             if let d = spec.driver, !run.stopRequested {
                 let system = AgentRules.system(phone: phone.name, app: spec.app)
                 run.add(.system, "Instructions", system); run.add(.prompt, "Prompt", prompt)
+                let whole = [prompt, spec.skill?.block ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                if let s = spec.skill { run.add(.prompt, "Skill: \(s.name)", s.block) }
                 var agent = AgentRunner(driver: d, transport: transport, tools: t, apiKey: await apiKey(d))
-                if spec.alter { agent.blocked = AgentRules.managedByApp }
+                if spec.alter { agent.blocked = AgentRules.managedByApp.union(AgentRules.reading) }
                 agent.maxTurns = spec.alter ? 120 : 60
-                let events = Task { [agent] in for await e in agent.run(system: system, prompt: prompt) { self.record(e, run) } }
+                let events = Task { [agent] in for await e in agent.run(system: system, prompt: whole) { self.record(e, run) } }
                 while !run.stopRequested, !Self.ended(run) { try await Task.sleep(nanoseconds: 200_000_000) }
                 events.cancel()
                 _ = await events.value

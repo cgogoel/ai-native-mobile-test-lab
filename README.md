@@ -92,7 +92,7 @@ manual version of every phone step.
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
 | `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
 | `scripts/setup-wifi-ap.sh`, `scripts/lab-ap-ctl` | Isolated Wi-Fi access point for the phones, and the root helper captures use |
-| `mcp/appfacts.py`, `handoffs.py`, `observe.py`, `alter.py`, `trace.js` | Reading an app's files, working out hand-offs from a recording, finding private data, changing replies, and watching an app run |
+| `mcp/appfacts.py`, `appcode.py`, `handoffs.py`, `observe.py`, `alter.py`, `trace.js` | Reading an app's files and code, working out hand-offs from a recording, finding private data, changing replies, and watching an app run |
 | `probe/`, `scripts/build-probe` | The Android probe app, built on the box from source. See [docs/mac-app.md](docs/mac-app.md#the-probe-app) |
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
 | `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
@@ -115,7 +115,8 @@ Android, without needing to see the screen), `wait`, `list_runs`, `analyse_run` 
 server-side TLS failures), `read_run_file`,
 `write_summary`, `check_phone` (finds and fixes settings that interrupt tests, like the screen timeout), `probe_info` + `probe_app` (Android: what other apps can reach in the app
 under test, tried from an app with no permissions), `probe_redirect` (Android: does the app open whatever another app hands it),
-`app_facts` (what the installed app declares, read from its own files), and `run_traffic_test` (a whole test in one call, which
+`app_facts` (what the installed app declares, read from its own files), `app_file_overview`, `app_file_code`, `app_file_search` and `app_file_read` (the same for an app file
+that isn't installed, with its Android code), and `run_traffic_test` (a whole test in one call, which
 local models handle far more reliably than long tool chains).
 
 ## Safety model

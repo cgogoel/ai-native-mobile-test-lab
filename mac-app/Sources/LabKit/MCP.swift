@@ -120,7 +120,7 @@ public actor LabTools {
 
     /// Tools that change nothing on the phone, so they can simply be asked again.
     static let repeatable: Set<String> = ["list_phones", "list_apps", "ensure_app", "list_runs", "capture_status", "check_phone", "start_phone",
-        "screenshot", "screenshot_marked", "ui_tree", "web_page", "web_links", "wait", "analyse_run", "read_run_file", "write_summary"]
+        "screenshot", "screenshot_marked", "ui_tree", "web_page", "web_links", "wait", "analyse_run", "app_file_overview", "app_file_code", "app_file_search", "app_file_read", "read_run_file", "write_summary"]
 
     /// A request that survives a dropped connection. nil: it was sent, and it isn't known whether it was done.
     private func steady(_ method: String, _ params: JSONValue, repeatable: Bool) async throws -> JSONValue? {

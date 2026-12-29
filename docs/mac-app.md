@@ -53,6 +53,8 @@ it can and says what it changed. **Phone Settings** in a phone's Actions menu sh
 current values, and the steps for anything you have to change by hand. That's everything
 on an iPhone, including Auto-Lock, which the box can't read.
 
+For a test a model runs, you can type what it should do, choose a [skill](#skills), or both.
+
 **Traffic capture** records what an app sends while you, or a model, use the phone.
 
 **Finding validation** starts from a scanner's report. SARIF and MobSF's JSON are read
@@ -91,6 +93,33 @@ to read its settings, and keeps the last ten .ipa files you installed.
 
 Runs are kept in `~/Library/Application Support/TestLab/Runs`, one folder each, with the
 capture files, scanner reports, summary and the full session.
+
+
+## Skills
+
+The **Skills** page keeps instructions you use again and again. Import a `SKILL.md`, a skill folder, or a `.skill`
+or `.zip` file, or write one there. Choose whether it's offered for tests, for [attack paths](attack-paths.md#have-a-model-write-them), or both.
+
+- Text files in the folder go to the model with it. Programs don't: the model has the lab's tools and nothing
+  that runs scripts. The page lists what's left out.
+- A skill can't lift the lab's limits: those are in the lab software, and in instructions that come first.
+- Importing one with the same name replaces it.
+- Skills are kept on your Mac, in `~/Library/Application Support/TestLab/Skills`, not in this repo or on the box.
+
+## Models
+
+**Claude** runs on the box. Any server that speaks the OpenAI chat format, such as LM Studio or Ollama, can be added
+on the Status page. The app passes its tool calls to the box.
+
+**bot.dev** serves a model picked for your Mac's memory ([bot.dev/local](https://bot.dev/local)). Once its `botdev`
+command is installed, the app can load and unload it:
+
+- **Load Model…** shows what `botdev run` would do, including any download, before you press Load.
+- **Unload** stops it and frees the memory. It's also unloaded when you quit the app.
+- A model you started in a Terminal window works too, but has to be stopped there with Control-C.
+- After loading, the app asks the model for one harmless tool call. If it doesn't make it, it may not be able to
+  use a phone.
+- To use another port, change the address under **Edit…**.
 
 ## Limits it keeps
 

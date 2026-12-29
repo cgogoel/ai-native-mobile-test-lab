@@ -12,6 +12,7 @@ import LabKit
     var body: some Scene {
         WindowGroup("Test Lab") {
             MainView().environment(model).environment(nav).tint(Color.lab).frame(minWidth: 1080, minHeight: 680)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.localServer.quit() }
         }
         // Output of background work, in a window of its own so the main one stays usable
         WindowGroup("Activity", id: "job", for: UUID.self) { id in
@@ -54,9 +55,9 @@ final class Keychain: SecretStore {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case status = "Status", test = "New Test", paths = "Attack Paths", running = "Running Tests", results = "Results"
+    case status = "Status", test = "New Test", paths = "Attack Paths", skills = "Skills", running = "Running Tests", results = "Results"
     var id: String { rawValue }
-    var icon: String { switch self { case .status: return "server.rack"; case .test: return "plus.circle"; case .paths: return "point.topleft.down.to.point.bottomright.curvepath"; case .running: return "waveform.path.ecg"; case .results: return "folder" } }
+    var icon: String { switch self { case .status: return "server.rack"; case .test: return "plus.circle"; case .paths: return "point.topleft.down.to.point.bottomright.curvepath"; case .skills: return "book.closed"; case .running: return "waveform.path.ecg"; case .results: return "folder" } }
 }
 
 struct MainView: View {
@@ -77,6 +78,7 @@ struct MainView: View {
             case .status: StatusView()
             case .test: NewTestView()
             case .paths: AttackPathsView()
+            case .skills: SkillsView()
             case .running: RunningView()
             case .results: ResultsView()
             }
@@ -137,7 +139,7 @@ struct JobWindow: View {
                 }.padding(16)
                 Divider()
                 TranscriptView(items: j.log, writing: j.writing, working: j.state == .running, follow: true)
-                if j.state != .running {
+                if j.state != .running, j.title.hasPrefix("Sorting") {
                     Divider()
                     Text(j.state == .stopped ? "Everything sorted before you stopped is kept." : "The findings table is up to date.").font(.callout).foregroundStyle(.secondary).padding(10)
                 }

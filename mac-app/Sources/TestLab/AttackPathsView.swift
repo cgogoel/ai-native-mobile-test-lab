@@ -15,6 +15,7 @@ struct AttackPathsView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var nav
     @State private var importing = false
+    @State private var generating = false
     @State private var shown: String?
     @State private var chain: String?
     @State private var route: String?
@@ -33,6 +34,7 @@ struct AttackPathsView: View {
             if case .success(let urls) = r { read(urls) }
         }
         .dropDestination(for: URL.self) { urls, _ in read(urls); return !urls.isEmpty }
+        .sheet(isPresented: $generating) { GenerateSheet { shown = $0; pick(nil) } }
     }
     private func read(_ urls: [URL]) {
         Task { if let id = await model.importPaths(urls, into: map?.id) { shown = id; pick(nil) } }
@@ -41,10 +43,11 @@ struct AttackPathsView: View {
 
     private var empty: some View {
         VStack(spacing: 14) {
-            ContentUnavailableView("Import an attack path report", systemImage: "point.topleft.down.to.point.bottomright.curvepath",
-                                   description: Text("Choose the attack path report (.md). Add its triage page (.html) too, if there is one: it says which hosts and code each weakness is about."))
+            ContentUnavailableView("Import or generate attack paths", systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                                   description: Text("Choose the attack path report (.md). Add its triage page (.html) too, if there is one: it says which hosts and code each weakness is about. Or have a model write one from scan files or the app itself."))
             HStack {
                 Button("Choose Files…") { importing = true }.buttonStyle(.borderedProminent)
+                Button("Generate…") { generating = true }
                 Button("Show an Example") { model.save(.example); shown = AttackMap.example.id }
             }
         }.padding(.bottom, 40).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.page)
@@ -78,7 +81,8 @@ struct AttackPathsView: View {
                 Picker("Report", selection: Binding(get: { s.map.id }, set: { shown = $0; pick(nil) })) {
                     ForEach(model.maps) { Text($0.version.isEmpty ? $0.title : "\($0.title) \($0.version)").tag($0.id) }
                 }.labelsHidden()
-                HStack { Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
+                HStack { Button("Generate…") { generating = true }; Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
+                Button("Save a Copy to Downloads") { model.export(s.map) }.controlSize(.small)
                 if s.map.files.count < 2 { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
             }.padding(12)
             Divider()
