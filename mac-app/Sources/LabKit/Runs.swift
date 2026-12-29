@@ -47,6 +47,8 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     public var setup: RunSetup?
     /// Whether the capture was copied to this Mac.
     public var saved: Bool?
+    /// What the model's part took. Missing when you used the phone yourself, and from older tests.
+    public var metrics: Metrics?, summaryUsage: Usage?
 
     public enum Ending: Sendable { case finished, early, failed }
     /// A test that was cut short still leaves a good capture. That's different from one that has nothing to show.
@@ -65,6 +67,11 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+extension RunRecord {
+    /// For someone comparing models: what each part of the test took.
+    public var took: String? { metrics.map { "Driving the phone: \($0.summary)" } }
+}
+
 public struct RunSetup: Codable, Equatable, Sendable {
     public var driver: UUID?
     /// What the person typed, without what the app added.
@@ -73,6 +80,8 @@ public struct RunSetup: Codable, Equatable, Sendable {
     /// Missing from tests made before there was one.
     public var alter: Bool?
     public var skill: UUID?, skillName: String?
+    /// The model that was chosen, and the ones that answered.
+    public var model: String?, models: [String]?
     public init() {}
 }
 

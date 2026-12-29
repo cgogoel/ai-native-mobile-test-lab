@@ -309,6 +309,7 @@ struct ModelsCard: View {
     @Environment(AppModel.self) private var model
     @Binding var editing: Driver?
     @State private var checking = false
+    @State private var choosing = false
     var body: some View {
         Card("AI models", icon: "sparkles") {
             ForEach(model.drivers) { d in
@@ -317,6 +318,7 @@ struct ModelsCard: View {
                     Spacer()
                     Pill(text: state(d).1, color: state(d).2)
                     if d.kind == .openAICompatible { Button("Edit…") { editing = d }.controlSize(.small) }
+                    else { Button("Models…") { choosing = true }.controlSize(.small).help("Which Claude model does what") }
                 }
                 if d.isBotdev, !model.isDemo { LocalModelControls() }
             }
@@ -327,7 +329,7 @@ struct ModelsCard: View {
                 if checking { ProgressView().controlSize(.small) }
             }
             Text("Claude runs on the box. Other models run wherever their server is, and this app passes their tool calls to the box.").font(.callout).foregroundStyle(.secondary)
-        }
+        }.sheet(isPresented: $choosing) { ClaudeSheet() }
     }
     private func state(_ d: Driver) -> (String, String, Color) {
         switch model.driverStates[d.id] ?? .unknown {
@@ -335,6 +337,41 @@ struct ModelsCard: View {
         case .ready(let s): return (s, "Ready", .green)
         case .unavailable(let s): return (s, "Not available", .orange)
         }
+    }
+}
+
+/// Which Claude model does what, in one place. The same choices are where the work is started.
+struct ClaudeSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var said: [String: String] = [:]
+    @State private var asking: String?
+    private var used: [String] { var s: [String] = []; for u in ModelUse.allCases { let m = model.claudeModel(u); if m != ClaudeModel.same, !s.contains(m) { s.append(m) } }; return s }
+
+    var body: some View {
+        Form {
+            Section("Which Claude model does what") { ForEach(ModelUse.allCases) { ClaudePicker(use: $0, label: $0.title) } }
+            Section("Can this account use them?") {
+                ForEach(used, id: \.self) { m in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(ClaudeModel.title(m)); Spacer()
+                            if asking == m { ProgressView().controlSize(.small) } else { Text(said[m] ?? "Not tried").foregroundStyle(.secondary).lineLimit(3) }
+                        }
+                        if let n = ClaudeModel.note(m) { Text(n).font(.callout).foregroundStyle(.secondary) }
+                    }
+                }
+                Button("Try Them") { Task { for m in used { asking = m; said[m] = await model.tryClaude(m) }; asking = nil } }.disabled(asking != nil || model.link != .connected)
+                Text("Asks each one a short question, which counts toward your usage.").font(.callout).foregroundStyle(.secondary)
+            }
+            Section("Other models") {
+                ForEach(model.otherClaude, id: \.self) { n in HStack { Text(n); Spacer(); Button("Remove") { model.removeClaude(n) }.controlSize(.small) } }
+                HStack { TextField("Name", text: $name, prompt: Text("claude-opus-5-5")); Button("Add") { model.addClaude(name); name = "" }.disabled(name.isEmpty) }
+                Text("Add a full name to stay on one version. Opus, Sonnet, Haiku and Fable always mean the newest one the box's Claude Code knows.").font(.callout).foregroundStyle(.secondary)
+            }
+            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }.formStyle(.grouped).frame(width: 540, height: 620)
     }
 }
 

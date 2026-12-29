@@ -79,6 +79,7 @@ struct TestSettings: View {
                     Text("Me").tag(UUID?.none)
                     ForEach(model.drivers) { d in Text(name(d)).tag(UUID?.some(d.id)) }
                 }
+                if driver?.kind == .claude { ClaudePicker(use: model.draft.kind == .capture ? .capture : .validation); ClaudeNote(use: model.draft.kind == .capture ? .capture : .validation) }
                 if driver != nil, !model.skills.filter(\.forTests).isEmpty { SkillPicker(skill: $model.draft.skill, forPaths: false) }
             }
             Section("App") {

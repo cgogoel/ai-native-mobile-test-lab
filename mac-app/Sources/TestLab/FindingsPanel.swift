@@ -288,6 +288,7 @@ struct ImportSheet: View {
                 HStack {
                     Text("\(choice.unmatchedCount) chosen types have no check yet. An AI model can look at them:").lineLimit(1)
                     ModelPicker(id: $driverID)
+                    if driverID == Driver.claude.id { ClaudePicker(use: .sorting, label: "").labelsHidden().fixedSize() }
                     TextField("Notes", text: $notes, prompt: Text("Notes for it (optional)")).textFieldStyle(.roundedBorder)
                 }
             }
@@ -323,6 +324,24 @@ struct ModelPicker: View {
     }
 }
 
+/// Which Claude model does a kind of work. Remembered for next time.
+struct ClaudePicker: View {
+    @Environment(AppModel.self) private var model
+    let use: ModelUse
+    var label = "Claude model"
+    var body: some View {
+        Picker(label, selection: Binding(get: { model.claudeModel(use) }, set: { model.claudeModels[use.rawValue] = $0 })) {
+            if use == .summaries { Text(ClaudeModel.title(ClaudeModel.same)).tag(ClaudeModel.same) }
+            ForEach(model.claudeChoices, id: \.self) { Text($0 == ClaudeModel.mythos ? "Mythos 5.2 (verified organizations)" : ClaudeModel.title($0)).tag($0) }
+        }
+    }
+}
+struct ClaudeNote: View {
+    @Environment(AppModel.self) private var model
+    let use: ModelUse
+    var body: some View { if let n = ClaudeModel.note(model.claudeModel(use)) { Text(n).font(.callout).foregroundStyle(.secondary) } }
+}
+
 struct SortSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -341,7 +360,8 @@ struct SortSheet: View {
                 Text("Shown by the current filter (\(model.bench.shown.count))").tag(true)
                 Text("All (\(model.bench.findings.count))").tag(false)
             }
-            HStack { Text("Model"); ModelPicker(id: $driverID) }
+            HStack { Text("Model"); ModelPicker(id: $driverID); if driverID == Driver.claude.id { ClaudePicker(use: .sorting, label: "").labelsHidden().fixedSize() } }
+            if driverID == Driver.claude.id { ClaudeNote(use: .sorting) }
             TextField("Notes", text: $notes, prompt: Text("Notes for it, such as: only the login flow matters")).textFieldStyle(.roundedBorder)
             if readyDrivers(model).isEmpty { Problem("No model is ready. See AI models on the Status page.") }
             HStack {

@@ -124,6 +124,7 @@ struct RunDetail: View {
             case .summary:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let t = run.took { Text(t).font(.callout).foregroundStyle(.secondary) }
                         if let p = run.problemText {
                             if run.ending == .early { Label("Ended early. \(p) What was captured up to then is saved.", systemImage: "info.circle").foregroundStyle(.secondary) }
                             else { Label(p, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }

@@ -52,6 +52,8 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
     public var manual: [String: Manual] = [:]
     public var files: [File] = []
     public var added = Date()
+    /// Only for a report a model wrote here.
+    public var made: Made?
 
     public func node(_ id: String) -> Node? { nodes.first { $0.id == id } }
     public func chain(_ id: String?) -> Chain? { chains.first { $0.id == id } }

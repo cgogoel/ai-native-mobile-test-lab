@@ -35,6 +35,8 @@ public struct RunSpec: Sendable {
     var untrusted: JSONValue?
     /// Dangerous calls are being stopped, so it's safe to try to cause one.
     var guarded = false
+    /// What driving the phone took. The summary is counted apart.
+    var metrics = Metrics()
     /// Text the model is writing right now.
     public let writing = LiveText()
     var task: Task<Void, Never>?
@@ -46,6 +48,8 @@ struct Settings: Codable {
     var box: BoxConnection?; var drivers: [Driver]
     /// Built-in models this app has added to the list before, so one that was removed stays away.
     var offered: [UUID]?
+    /// Which Claude model does what, and any added by name.
+    var claude: [String: String]?, otherClaude: [String]?
 }
 
 @MainActor @Observable public final class AppModel {
@@ -70,8 +74,14 @@ struct Settings: Codable {
     /// Which check each of your scanner's rules gets. Loaded by the person, and never sent anywhere.
     public private(set) var rules: RuleList?
     public private(set) var runs: [RunRecord] = []
+    /// By ModelUse. Missing means the usual one.
+    public var claudeModels: [String: String] = [:] { didSet { if ready { saveSettings() } } }
+    public internal(set) var otherClaude: [String] = [] { didSet { if ready { saveSettings() } } }
+    @ObservationIgnored private var ready = false
     /// Instructions kept for reuse in tests and for attack paths.
     public internal(set) var skills: [Skill] = []
+    /// Comparisons of models at writing attack paths.
+    public internal(set) var studies: [Study] = []
     /// bot.dev's model on this Mac.
     public let localServer: LocalServer
     /// Attack path reports, newest first.
@@ -104,6 +114,7 @@ struct Settings: Codable {
         drivers = s?.drivers ?? [.claude, .lmStudio]
         if s?.offered?.contains(Driver.botdev.id) != true, !drivers.contains(where: \.isBotdev) { drivers.append(.botdev) }
         rules = (try? Data(contentsOf: base.appendingPathComponent("rules.json"))).flatMap { try? RuleList.read($0) }
+        claudeModels = s?.claude ?? [:]; otherClaude = s?.otherClaude ?? []; ready = true
         self.localServer.changed = { [weak self] in
             guard let self, !self.isDemo, self.drivers.contains(where: \.isBotdev) else { return }
             self.driverStates[Driver.botdev.id] = self.localState()
@@ -133,6 +144,9 @@ struct Settings: Codable {
         let kept = skillFolder
         let mine = await offMain { Self.readSkills(kept) }
         skills += mine.filter { m in !skills.contains { $0.id == m.id } }
+        let where_ = studyFolder
+        let found = await offMain { Self.readStudies(where_) }
+        studies += found.filter { m in !studies.contains { $0.id == m.id } }
         let s = secrets
         let p = await offMain { s.get("box-password") }
         if adminPassword == nil { adminPassword = p }
@@ -237,7 +251,7 @@ struct Settings: Codable {
     private func saveSettings() {
         guard !isDemo else { return }
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(Settings(box: box, drivers: drivers, offered: [Driver.botdev.id])).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
+        try? JSONEncoder().encode(Settings(box: box, drivers: drivers, offered: [Driver.botdev.id], claude: claudeModels, otherClaude: otherClaude)).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
     }
 
     // MARK: Connecting
@@ -475,9 +489,11 @@ struct Settings: Codable {
     @discardableResult public func sort(_ types: [IssueType], with d: Driver, notes: String) -> Job? {
         guard let transport, !types.isEmpty else { return nil }
         if jobs.contains(where: { $0.state == .running && $0.hasWindow }) { message = "Findings are already being sorted."; return nil }
-        return job("Sorting \(types.count) issue type\(types.count == 1 ? "" : "s") with \(d.name)", window: true) { j in
+        let d = chosen(d, for: .sorting)
+        return job("Sorting \(types.count) issue type\(types.count == 1 ? "" : "s") with \(d.title)", window: true) { j in
             let size = 20, key = await self.apiKey(d)
-            var bad = 0
+            var bad = 0, took = Metrics()
+            let began = Date()
             @MainActor func add(_ k: TranscriptItem.Kind, _ title: String, _ text: String) {
                 let i = TranscriptItem(k, title, text); j.log.append(i); self.bench.logged([i])
             }
@@ -491,6 +507,7 @@ struct Settings: Codable {
                     add(.prompt, "Prompt, \(j.detail.lowercased())", prompt)
                     var answer: String?
                     for await e in AgentRunner(driver: d, transport: transport, tools: t, apiKey: key).run(system: Triage.system, prompt: prompt, useTools: false) {
+                        took.note(e)
                         if case .partial(let s) = e { j.writing.add(s) }
                         if case .finished(let s) = e { answer = s }
                         if case .failed(let s) = e, j.state == .running { add(.error, d.name, s); bad += 1 }
@@ -502,13 +519,14 @@ struct Settings: Codable {
                             let fits = part.filter { got[$0.id]?.check != nil }.count
                             add(.note, "", "\(fits) of \(part.count) matched to a check.")
                             add(.model, "", part.compactMap { p in got[p.id].map { "\(p.title): \($0.fact?.title ?? $0.check?.title ?? "no check"). \($0.why)" } }.joined(separator: "\n"))
-                            self.bench.apply(got, by: d.name)
+                            self.bench.apply(got, by: d.title)
                         } else { add(.error, "", "The answer couldn't be read, so these are unchanged:\n\(answer.prefix(2000))"); bad += 1 }
                     } else if bad >= 2 { break }   // it isn't answering at all
                     j.progress = Double(start + part.count) / Double(types.count)
                 }
                 await t.close()
             } catch { add(.error, "", error.localizedDescription); bad += 1 }
+            took.seconds = Date().timeIntervalSince(began); add(.note, "", "Sorting took \(took.summary).")
             if bad > 0 { j.finish(.failed("Some issue types weren't sorted. See the output."), "Finished with problems") }
         }
     }
@@ -627,13 +645,15 @@ struct Settings: Codable {
     @discardableResult public func launch(_ spec: RunSpec) -> LiveRun? {
         guard let transport, let phone = phones.first(where: { $0.name == spec.phone }) else { message = "Choose a phone."; return nil }
         guard !isTesting(phone.name) else { message = "\(phone.name) is already being used for a test."; return nil }
+        var spec = spec
+        spec.driver = spec.driver.map { chosen($0, for: spec.kind == .capture ? .capture : .validation) }
         let label = Self.cleanLabel(spec.label.isEmpty ? (spec.app.isEmpty ? spec.kind.rawValue : spec.app) : spec.label)
         let prompt = spec.kind == .validation ? Self.validationPrompt(spec, probe: features.probe && phone.isAndroid) : spec.prompt
         let run = LiveRun(RunRecord(kind: spec.kind, label: label, app: spec.app, phone: phone.name,
-                                    driver: spec.driver?.name ?? "You", prompt: spec.driver == nil ? spec.prompt : prompt))
+                                    driver: spec.driver?.title ?? "You", prompt: spec.driver == nil ? spec.prompt : prompt))
         run.record.reports = spec.reports.map(\.name)
         var setup = RunSetup()
-        setup.driver = spec.driver?.id; setup.prompt = spec.prompt; setup.recordScreen = spec.recordScreen
+        setup.driver = spec.driver?.id; setup.model = spec.driver?.model; setup.prompt = spec.prompt; setup.recordScreen = spec.recordScreen
         setup.skill = spec.skill?.id; setup.skillName = spec.driver == nil ? nil : spec.skill?.name
         setup.resetApp = spec.resetApp; setup.turnOffAfter = spec.turnOffAfter; setup.uninstallAfter = spec.uninstallAfter; setup.alter = spec.alter
         run.record.setup = setup
@@ -666,6 +686,7 @@ struct Settings: Codable {
         let store = self.store
         var s = await offMain { store.spec(r) }
         s.driver = r.driver == "You" ? nil : driver(of: r)
+        if s.driver?.kind == .claude, let m = r.setup?.model { s.driver!.model = m }   // the same one, whatever is chosen now
         s.skill = skill(r.setup?.skill)
         if let gone = r.setup?.skillName, s.skill == nil { message = "The skill \"\(gone)\" was removed, so this test can't be repeated as it was."; return nil }
         if let rules { s.findings = rules.apply(to: s.findings) }
@@ -676,6 +697,7 @@ struct Settings: Codable {
         let store = self.store
         draft = await offMain { store.spec(r) }
         draftDriver = r.driver == "You" ? nil : driver(of: r)?.id
+        if draftDriver == Driver.claude.id, let m = r.setup?.model { claudeModels[(r.kind == .capture ? ModelUse.capture : .validation).rawValue] = m }
         draft.skill = skill(r.setup?.skill)
     }
 
@@ -761,10 +783,13 @@ struct Settings: Codable {
                 var agent = AgentRunner(driver: d, transport: transport, tools: t, apiKey: await apiKey(d))
                 if spec.alter { agent.blocked = AgentRules.managedByApp.union(AgentRules.reading) }
                 agent.maxTurns = spec.alter ? 120 : 60
+                let began = Date()
                 let events = Task { [agent] in for await e in agent.run(system: system, prompt: whole) { self.record(e, run) } }
                 while !run.stopRequested, !Self.ended(run) { try await Task.sleep(nanoseconds: 200_000_000) }
                 events.cancel()
                 _ = await events.value
+                run.metrics.seconds = Date().timeIntervalSince(began); run.record.metrics = run.metrics
+                run.add(.note, "", "Driving the phone took \(run.metrics.summary).")
             } else {
                 run.add(.note, "", "Recording. Use the phone, then press Stop.")
                 while !run.stopRequested { try await Task.sleep(nanoseconds: 200_000_000) }
@@ -896,11 +921,20 @@ struct Settings: Codable {
     }
 
     private static func ended(_ r: LiveRun) -> Bool { r.transcript.last.map { $0.title == "Finished" || $0.title == "Stopped" } ?? false }
+    /// Says which model answered, and when that isn't the one chosen: safeguards can hand a request to another.
+    private func answering(_ m: String, asked: String, _ run: LiveRun) {
+        let fits = ClaudeModel.fits(asked, m)
+        run.add(fits ? .note : .error, "", fits ? "Model: \(m)" : "\(m) is answering, not the \(ClaudeModel.title(asked)) you chose.")
+        if run.record.setup?.models?.contains(m) != true { run.record.setup?.models = (run.record.setup?.models ?? []) + [m] }
+    }
     private func record(_ e: AgentEvent, _ run: LiveRun) {
         if case .partial(let s) = e { run.writing.add(s); return }
         run.writing.clear()
+        run.metrics.note(e)
         switch e {
         case .partial: break
+        case .model(let m): answering(m, asked: run.record.setup?.model ?? "", run)
+        case .usage: break
         case .text(let s): run.add(.model, "", s)
         case .toolCall(let n, let a): run.add(.toolCall, n, a)
         case .toolResult(let n, let s, let bad): run.add(bad ? .error : .toolResult, n, s)
@@ -936,6 +970,8 @@ struct Settings: Codable {
 
     private func summarise(_ run: LiveRun, _ d: Driver, _ analysis: JSONValue) async {
         guard let transport, let t = try? await LabTools(transport) else { return }
+        var d = d
+        if d.kind == .claude, claudeModel(.summaries) != ClaudeModel.same { d.model = claudeModel(.summaries) }
         let outcomes = run.record.outcomes
         let (data, verdicts) = await offMain { (String(Judge.forSummary(analysis).line.prefix(60_000)), Judge.grouped(outcomes)) }
         let prompt = """
@@ -954,6 +990,8 @@ struct Settings: Codable {
         let agent = AgentRunner(driver: d, transport: transport, tools: t, apiKey: await apiKey(d))
         for await e in agent.run(system: "You write accurate, plain summaries of mobile app tests.", prompt: prompt, useTools: false) {
             if case .partial(let s) = e { run.writing.add(s) } else { run.writing.clear() }
+            if case .usage(let u) = e { run.record.summaryUsage = (run.record.summaryUsage ?? Usage()) + u }
+            if case .model(let m) = e, m != run.record.setup?.models?.last { answering(m, asked: d.model, run) }
             if case .finished(let s) = e, !s.isEmpty { run.record.summary = s; run.add(.model, "Summary", s) }
             if case .failed(let s) = e { run.add(.error, "Summary", s) }
         }

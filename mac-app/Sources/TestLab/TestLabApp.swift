@@ -55,9 +55,9 @@ final class Keychain: SecretStore {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case status = "Status", test = "New Test", paths = "Attack Paths", skills = "Skills", running = "Running Tests", results = "Results"
+    case status = "Status", test = "New Test", paths = "Attack Paths", skills = "Skills", studies = "Studies", running = "Running Tests", results = "Results"
     var id: String { rawValue }
-    var icon: String { switch self { case .status: return "server.rack"; case .test: return "plus.circle"; case .paths: return "point.topleft.down.to.point.bottomright.curvepath"; case .skills: return "book.closed"; case .running: return "waveform.path.ecg"; case .results: return "folder" } }
+    var icon: String { switch self { case .status: return "server.rack"; case .test: return "plus.circle"; case .paths: return "point.topleft.down.to.point.bottomright.curvepath"; case .skills: return "book.closed"; case .studies: return "chart.bar.xaxis"; case .running: return "waveform.path.ecg"; case .results: return "folder" } }
 }
 
 struct MainView: View {
@@ -79,6 +79,7 @@ struct MainView: View {
             case .test: NewTestView()
             case .paths: AttackPathsView()
             case .skills: SkillsView()
+            case .studies: StudiesView()
             case .running: RunningView()
             case .results: ResultsView()
             }

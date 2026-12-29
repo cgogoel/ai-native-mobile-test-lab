@@ -2,6 +2,7 @@ import Foundation
 
 /// What to make attack paths from.
 public struct PathRequest: Sendable {
+    /// Any number of files about the same app: findings, traffic, packets, software lists. Each is recognized by its contents.
     public var scans: [(name: String, data: Data)] = []
     public var app: URL?
     public var skill: Skill?
@@ -13,66 +14,6 @@ public struct PathRequest: Sendable {
     public var isEmpty: Bool { scans.isEmpty && app == nil }
     public static let appTypes = ["apk", "ipa", "xapk", "apks", "apkm"]
     public static func isApp(_ u: URL) -> Bool { appTypes.contains(u.pathExtension.lowercased()) }
-}
-
-/// A scan file made short enough for a model: what it says about each kind of issue, without repeating it for every place.
-struct ScanDigest: Equatable, Sendable {
-    var kind: String, text: String, app = "", version = ""
-
-    static func read(_ data: Data, name: String, limit: Int) -> ScanDigest {
-        let j = JSONValue.parse(data)
-        if let e = j?["log"]?["entries"]?.array { return ScanDigest(kind: "recorded traffic", text: traffic(e, limit)) }
-        if let c = j?["components"]?.array, j?["bomFormat"] != nil || j?["specVersion"] != nil {
-            let m = j?["metadata"]?["component"]
-            return ScanDigest(kind: "list of the software in the app", text: cut(c.compactMap { x in x["name"]?.string.map { "- " + [$0, x["version"]?.string ?? ""].filter { !$0.isEmpty }.joined(separator: " ") } }.unique, limit, "components"),
-                              app: m?["bom-ref"]?.string.flatMap { AppSource.isAppID($0) ? $0 : nil } ?? "", version: m?["version"]?.string ?? "")
-        }
-        if let f = try? ScanImport.parse(data, fileName: name) {
-            var d = ScanDigest(kind: "\(f.count) scanner findings", text: findings(f, limit))
-            d.app = [j?["package_name"], j?["bundle_id"], j?["packageName"]].compactMap { $0?.string }.first(where: AppSource.isAppID) ?? ""
-            d.version = (j?["version_name"] ?? j?["app_version"])?.string ?? ""
-            return d
-        }
-        let s = String(decoding: data.prefix(limit * 4), as: UTF8.self)
-        return ScanDigest(kind: "a file in a format this app doesn't know", text: s.count > limit ? s.prefix(limit) + "\n(the rest is left out)" : s)
-    }
-    private static func cut(_ lines: [String], _ limit: Int, _ what: String) -> String {
-        var out: [String] = [], size = 0
-        for l in lines { size += l.count + 1; if size > limit { out.append("(\(lines.count - out.count) more \(what) left out)"); break }; out.append(l) }
-        return out.joined(separator: "\n")
-    }
-    static func findings(_ all: [Finding], _ limit: Int) -> String {
-        var order: [String] = [], groups: [String: [Finding]] = [:]
-        for f in all { if groups[f.typeID] == nil { order.append(f.typeID) }; groups[f.typeID, default: []].append(f) }
-        let sorted = order.map { groups[$0]! }.sorted { $0[0].severity > $1[0].severity }
-        // Every kind of issue gets a turn before any gets many places
-        let places = max(1, min(8, limit / max(1, sorted.count) / 260))
-        return cut(sorted.map { g in
-            let f = g[0]
-            var t = "- [\(f.severity.title)] \(f.title)" + (f.rule.isEmpty || f.rule == f.title ? "" : " (\(f.rule.prefix(80)))") + (f.cwes.isEmpty ? "" : " " + f.cwes.map { "CWE-\($0)" }.joined(separator: " ")) + (g.count > 1 ? ", \(g.count) places" : "")
-            if !f.detail.isEmpty { t += "\n  " + f.detail.prefix(280).replacingOccurrences(of: "\n", with: " ") }
-            for x in g.prefix(places) {
-                let code = (x.code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
-                t += "\n  at " + (x.locations.first ?? "no place given") + (code.isEmpty ? "" : ": " + code.prefix(160))
-                if let s = x.flow.first, let e = x.flow.last, x.flow.count > 1 { t += "\n     data from \(s.prefix(120)) to \(e.prefix(120))" }
-            }
-            return t
-        }, limit, "kinds of issue")
-    }
-    /// Hosts and paths only. What was sent, headers and anything after a question mark stay out.
-    static func traffic(_ entries: [JSONValue], _ limit: Int) -> String {
-        var order: [String] = [], at: [String: (n: Int, paths: [String])] = [:]
-        for e in entries {
-            guard let u = e["request"]?["url"]?.string.flatMap({ URLComponents(string: $0) }), let h = u.host else { continue }
-            let k = "\(u.scheme ?? "")://\(h)" + (u.port.map { ":\($0)" } ?? "")
-            if at[k] == nil { order.append(k); at[k] = (0, []) }
-            at[k]!.n += 1
-            let type = e["response"]?["content"]?["mimeType"]?.string?.split(separator: ";").first.map(String.init) ?? ""
-            let p = "\(e["request"]?["method"]?.string ?? "GET") \(u.path.prefix(90)) \(e["response"]?["status"]?.int ?? 0) \(type)"
-            if at[k]!.paths.count < 6, !at[k]!.paths.contains(p) { at[k]!.paths.append(p) }
-        }
-        return cut(order.sorted { ($0.hasPrefix("http:") ? 0 : 1, -at[$0]!.n) < ($1.hasPrefix("http:") ? 0 : 1, -at[$1]!.n) }.map { "- \($0), \(at[$0]!.n) requests" + at[$0]!.paths.map { "\n  " + $0 }.joined() }, limit, "hosts")
-    }
 }
 
 /// Asks a model for attack paths, and turns its answer into a report this app can read. The model fills in
@@ -117,6 +58,7 @@ enum PathWriter {
         if !typed.isEmpty { t.append("From the person: " + typed) }
         t.append("Write the attack paths for this app." + (r.appID.isEmpty ? "" : " Its id is \(r.appID)."))
         if let file { t.append(withTools.replacingOccurrences(of: fileMark, with: file)) }
+        if scans.count > 1 { t.append("The \(scans.count) files below are about the same app and belong together. \"holds\" says what Test Lab took each one for; if the contents show something else, go by the contents. Use them together: a finding in one can be shown, or ruled out, by another, such as a flaw in the code and the traffic it leads to.") }
         for s in scans { t.append("<scan file=\"\(s.name)\" holds=\"\(s.digest.kind)\">\n\(s.digest.text)\n</scan>") }
         if let overview { t.append("<app_overview>\n\(overview)\n</app_overview>") }
         t.append(shape)
@@ -142,7 +84,7 @@ enum PathWriter {
         return nil
     }
 
-    struct Made: Sendable { var map: AttackMap, notes: [String] }
+    struct Made: Sendable { var map: AttackMap, notes: [String], unseen = 0 }
 
     /// Makes the report, or says what's wrong with the answer in words a model can act on.
     static func make(_ answer: String, request r: PathRequest, seen: String, known: (app: String, version: String), by model: String, now: Date = Date()) throws -> Made {
@@ -237,7 +179,7 @@ enum PathWriter {
         guard !m.chains.isEmpty else { throw LabError("None of the paths leads from an attacker to its goal.") }
         let list = rows.map { "  " + $0.line.replacingOccurrences(of: "</", with: "<\\/") }.joined(separator: ",\n")
         m.add(triage: rows, file: .init(name: base + ".html", data: Data(("<!doctype html><meta charset=\"utf-8\"><title>\(title)</title>\n<h1>\(title) <span class=\"mono\">\(app)</span></h1><p>Findings behind the attack paths. Import this file together with \(base).md.</p><script>\nconst F = [\n\(list)\n];\n</script>\n").utf8)))
-        return Made(map: m, notes: notes)
+        return Made(map: m, notes: notes, unseen: unseen.count)
     }
     /// Class names, source files and hosts in a text: things that can be looked up.
     static func places(_ s: String) -> [String] {
@@ -251,6 +193,120 @@ enum PathWriter {
     }
 }
 
+/// What came of asking a model for attack paths. There's something to learn from the ones that fail, too.
+struct Written: Sendable {
+    var map: AttackMap?, notes: [String] = [], problem: String?
+    var metrics = Metrics(), digests: [(name: String, digest: ScanDigest)] = []
+    var stopped = false
+    /// The model gave an answer at least once.
+    var answered = false
+    /// Whether not getting a map says something about the model, and not about a connection, a plan's limit or a busy server.
+    var isResult: Bool {
+        if map != nil || answered { return true }
+        let p = (problem ?? "").lowercased()
+        if ["limit", "overloaded", "connection", "credit", "network", "timed out", "isn't available", "not available", "sign", "api error: 5", "couldn't be sent", "not running"].contains(where: { p.contains($0) }) { return p.contains("steps") || p.contains("max_turns") }
+        return metrics.toolCalls > 0 || (metrics.usage.output ?? 0) > 0
+    }
+}
+
+extension AttackMap {
+    /// How a generated report was made.
+    public struct Made: Codable, Equatable, Sendable {
+        public var model: String, inputs: [String], skill: String?, metrics: Metrics, notes: [String]
+        /// Weaknesses it named, and how many of those have evidence that isn't in what it was given.
+        public var weaknesses = 0, unseen = 0
+    }
+}
+
+/// A connection to the lab that can be told to log and to stop, whoever is asking.
+struct Writer: Sendable {
+    var driver: Driver, transport: Transport, key: String?
+    var log: @MainActor @Sendable (TranscriptItem.Kind, String, String) -> Void
+    var partial: @MainActor @Sendable (String?) -> Void
+    var detail: @MainActor @Sendable (String) -> Void
+    var running: @MainActor @Sendable () -> Bool
+
+    /// Puts an app file on the box. Returns the name the lab's tools know it by.
+    static func send(_ u: URL, _ transport: Transport) async throws -> String {
+        let access = u.startReading(); defer { if access { u.stopReading() } }
+        let ext = u.pathExtension.lowercased()
+        guard PathRequest.appTypes.contains(ext) else { throw LabError("\(u.lastPathComponent) isn't an .apk or .ipa file.") }
+        let sent = await transport.send(u, to: "mkdir -p ~/lab/files && t=$(mktemp ~/lab/files/.new.XXXXXX) && cat > \"$t\" && n=$(sha256sum \"$t\" | cut -c1-16).\(ext) && mv \"$t\" ~/lab/files/$n && echo $n", as: .lab)
+        let n = sent.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard sent.ok, n.range(of: "^[0-9a-f]{16}\\.\(ext)$", options: .regularExpression) != nil else { throw LabError("The file couldn't be sent to the box. \(sent.error.suffix(200))") }
+        return n
+    }
+
+    /// `mark` goes in front of the instructions. A different one each time keeps a server from reusing work it did for an earlier run.
+    func write(_ r: PathRequest, mark: String = "") async -> Written {
+        var out = Written(), tools: LabTools?
+        do {
+            let t = try await LabTools(transport); tools = t
+            await detail("Reading the files")
+            let scans = await offMain { ScanDigest.read(all: r.scans) }
+            out.digests = scans
+            for s in scans { await log(.note, "", "\(s.name): \(s.digest.kind)\(s.digest.isCut ? ", shortened" : "").") }
+            var known = (app: scans.map(\.digest.app).first { !$0.isEmpty } ?? "", version: scans.map(\.digest.version).first { !$0.isEmpty } ?? "")
+            var file: String?, overview: String?
+            if let u = r.app {
+                await detail("Sending \(u.lastPathComponent) to the box")
+                let n = try await Self.send(u, transport)
+                await detail("Reading the app. A large one can take a few minutes.")
+                let o = try await t.need("app_file_overview", ["file": .string(n)])
+                file = n; overview = o.value?.line ?? o.text
+                known = (o.value?["package"]?.string ?? known.app, o.value?["facts"]?["version"]?.string ?? known.version)
+                await log(.toolResult, "app_file_overview", overview!)
+            }
+            let prompt = PathWriter.prompt(r, scans: scans, file: file, overview: overview), system = (mark.isEmpty ? "" : mark + "\n\n") + PathWriter.system
+            await log(.system, "Instructions", system); await log(.prompt, "Prompt", prompt)
+            // What the model was given, without the shape it's told to fill in: evidence is looked up here
+            var seen = scans.map(\.digest.text).joined(separator: "\n") + (overview ?? ""), answer = "", why = ""
+            var agent = AgentRunner(driver: driver, transport: transport, tools: t, apiKey: key)
+            agent.maxTurns = 90; agent.plain = true
+            agent.blocked = Set(try await t.tools().map(\.name)).subtracting(AgentRules.reading)
+            out.metrics.effort = driver.effort ?? ""
+            let began = Date()
+            for turn in 0..<3 where await running() {
+                await detail(turn == 0 ? (file == nil ? "Working out the paths" : "Looking through the app") : "Asking for a corrected answer")
+                let ask = turn == 0 ? prompt : "This answer couldn't be used. \(why)\n\n<answer>\n\(answer.prefix(60_000))\n</answer>\n\nCorrect it, keeping what was right. \(PathWriter.shape)"
+                if turn > 0 { out.metrics.corrections += 1; await log(.prompt, "Correction", why) }
+                var got: String?, failed: String?
+                for await e in agent.run(system: system, prompt: ask, useTools: turn == 0 && file != nil) {
+                    guard await running() else { break }
+                    out.metrics.note(e)
+                    if case .partial(let s) = e { await partial(s); continue }
+                    await partial(nil)
+                    switch e {
+                    case .text(let s): await log(.model, "", s)
+                    case .model(let m): let ok = ClaudeModel.fits(driver.model, m); await log(ok ? .note : .error, "", ok ? "Model: \(m)" : "\(m) is answering, not the \(ClaudeModel.title(driver.model)) you chose.")
+                    case .toolCall(let n, let a): await log(.toolCall, n, a)
+                    case .toolResult(let n, let s, let bad): await log(bad ? .error : .toolResult, n, s); if !bad { seen += "\n" + s }
+                    case .finished(let s): got = s
+                    case .failed(let s): failed = s; await log(.error, driver.name, s)
+                    case .partial, .usage: break
+                    }
+                }
+                out.metrics.seconds = Date().timeIntervalSince(began)
+                guard await running() else { break }
+                guard let got, !got.isEmpty else { out.problem = failed ?? "\(driver.name) didn't give an answer."; break }
+                answer = got; out.answered = true
+                let (text, all, k, by) = (got, seen, known, driver.title)
+                do {
+                    let made = try await offMain { try PathWriter.make(text, request: r, seen: all, known: k, by: by) }
+                    var m = made.map
+                    m.made = .init(model: by, inputs: r.scans.map(\.name) + [r.app?.lastPathComponent].compactMap { $0 }, skill: r.skill?.name, metrics: out.metrics, notes: made.notes, weaknesses: m.nodes.filter { $0.kind == .issue }.count, unseen: made.unseen)
+                    out.map = m; out.notes = made.notes; out.problem = nil; break
+                } catch { why = error.localizedDescription; out.problem = "The answers couldn't be used. \(why)"; await log(.error, "", why) }
+            }
+            if out.map == nil, !answer.isEmpty { await log(.model, "The last answer", answer) }
+            await log(.note, "", "This took \(out.metrics.summary).")
+        } catch { out.problem = error.localizedDescription; await log(.error, "", error.localizedDescription) }
+        await tools?.close()
+        out.stopped = await !running()
+        return out
+    }
+}
+
 extension AppModel {
     /// Has a model write attack paths from scan files, an app file, or both. The result goes on the Attack Paths page.
     @discardableResult public func generate(_ r: PathRequest, with d: Driver, done: @escaping @MainActor (String) -> Void = { _ in }) -> Job? {
@@ -258,78 +314,22 @@ extension AppModel {
         guard !r.isEmpty else { message = "Choose scan files or an app file first."; return nil }
         if r.app != nil, !features.appFiles { message = "Reading an app file needs newer lab software on the box. Update it on the Status page."; return nil }
         if jobs.contains(where: { $0.state == .running && $0.hasWindow }) { message = "A model is already working. Wait for it, or stop it."; return nil }
-        return job("Writing attack paths with \(d.name)", window: true) { j in
-            @MainActor func add(_ k: TranscriptItem.Kind, _ title: String, _ text: String) { j.log.append(TranscriptItem(k, title, text)) }
-            var tools: LabTools?
-            do {
-                let t = try await LabTools(transport); tools = t
-                j.detail = "Reading the files"
-                let each = 90_000 / max(1, r.scans.count)
-                let scans = await offMain { r.scans.map { (name: $0.name, digest: ScanDigest.read($0.data, name: $0.name, limit: each)) } }
-                for s in scans { add(.note, "", "\(s.name): \(s.digest.kind).") }
-                var known = (app: scans.map(\.digest.app).first { !$0.isEmpty } ?? "", version: scans.map(\.digest.version).first { !$0.isEmpty } ?? "")
-                var file: String?, overview: String?
-                if let u = r.app {
-                    j.detail = "Sending \(u.lastPathComponent) to the box"
-                    let access = u.startReading(); defer { if access { u.stopReading() } }
-                    let ext = u.pathExtension.lowercased()
-                    guard PathRequest.appTypes.contains(ext) else { throw LabError("\(u.lastPathComponent) isn't an .apk or .ipa file.") }
-                    let sent = await transport.send(u, to: "mkdir -p ~/lab/files && t=$(mktemp ~/lab/files/.new.XXXXXX) && cat > \"$t\" && n=$(sha256sum \"$t\" | cut -c1-16).\(ext) && mv \"$t\" ~/lab/files/$n && echo $n", as: .lab)
-                    let n = sent.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard sent.ok, n.range(of: "^[0-9a-f]{16}\\.\(ext)$", options: .regularExpression) != nil else { throw LabError("The file couldn't be sent to the box. \(sent.error.suffix(200))") }
-                    j.detail = "Reading the app. A large one can take a few minutes."
-                    let o = try await t.need("app_file_overview", ["file": .string(n)])
-                    file = n; overview = o.value?.line ?? o.text
-                    known = (o.value?["package"]?.string ?? known.app, o.value?["facts"]?["version"]?.string ?? known.version)
-                    add(.toolResult, "app_file_overview", overview!)
-                }
-                guard j.state == .running else { await t.close(); return }
-                let prompt = PathWriter.prompt(r, scans: scans, file: file, overview: overview)
-                add(.system, "Instructions", PathWriter.system); add(.prompt, "Prompt", prompt)
-                // What the model was given, without the shape it's told to fill in: evidence is looked up here
-                var seen = scans.map(\.digest.text).joined(separator: "\n") + (overview ?? ""), answer = "", why = ""
-                var agent = AgentRunner(driver: d, transport: transport, tools: t, apiKey: await self.apiKey(d))
-                agent.maxTurns = 90
-                agent.blocked = Set(try await t.tools().map(\.name)).subtracting(AgentRules.reading)
-                for turn in 0..<3 where j.state == .running {
-                    j.detail = turn == 0 ? (file == nil ? "Working out the paths" : "Looking through the app") : "Asking for a corrected answer"
-                    let ask = turn == 0 ? prompt : "This answer couldn't be used. \(why)\n\n<answer>\n\(answer.prefix(60_000))\n</answer>\n\nCorrect it, keeping what was right. \(PathWriter.shape)"
-                    if turn > 0 { add(.prompt, "Correction", why) }
-                    var got: String?
-                    for await e in agent.run(system: PathWriter.system, prompt: ask, useTools: turn == 0 && file != nil) {
-                        guard j.state == .running else { break }
-                        if case .partial(let s) = e { j.writing.add(s); continue }
-                        j.writing.clear()
-                        switch e {
-                        case .text(let s): add(.model, "", s)
-                        case .toolCall(let n, let a): add(.toolCall, n, a)
-                        case .toolResult(let n, let s, let bad): add(bad ? .error : .toolResult, n, s); if !bad { seen += "\n" + s }
-                        case .finished(let s): got = s
-                        case .failed(let s): add(.error, d.name, s)
-                        case .partial: break
-                        }
-                    }
-                    guard j.state == .running else { break }
-                    guard let got, !got.isEmpty else { throw LabError("\(d.name) didn't give an answer.") }
-                    answer = got
-                    let (text, all, k) = (got, seen, known)
-                    do {
-                        let made = try await offMain { try PathWriter.make(text, request: r, seen: all, known: k, by: d.name) }
-                        await t.close()
-                        made.notes.forEach { add(.note, "", $0) }
-                        self.save(made.map)
-                        let c = made.map.chains.count
-                        add(.model, "", made.map.chains.map { "- **\($0.id) \($0.title)**" }.joined(separator: "\n"))
-                        j.finish(.done, "\(c) path\(c == 1 ? "" : "s"), on the Attack Paths page. None is tested yet." + (made.notes.isEmpty ? "" : " See the notes."))
-                        done(made.map.id); return
-                    } catch { why = error.localizedDescription; add(.error, "", why) }
-                }
-                await t.close()
-                if j.state == .running { add(.model, "The last answer", answer); j.finish(.failed("The answers couldn't be used. \(why)"), "No usable answer after three tries") }
-            } catch {
-                await tools?.close()
-                if j.state == .running { add(.error, "", error.localizedDescription); j.finish(.failed(error.localizedDescription), error.localizedDescription) }
-            }
+        let d = chosen(d, for: .paths)
+        return job("Writing attack paths with \(d.title)", window: true) { j in
+            let w = await self.writer(d, transport, j).write(r)
+            guard j.state == .running else { return }
+            guard let m = w.map else { j.finish(.failed(w.problem ?? "No usable answer."), "No usable answer"); return }
+            w.notes.forEach { j.log.append(TranscriptItem(.note, "", $0)) }
+            self.save(m)
+            let c = m.chains.count
+            j.log.append(TranscriptItem(.model, "", m.chains.map { "- **\($0.id) \($0.title)**" }.joined(separator: "\n")))
+            j.finish(.done, "\(c) path\(c == 1 ? "" : "s"), on the Attack Paths page. None is tested yet." + (w.notes.isEmpty ? "" : " See the notes."))
+            done(m.id)
         }
+    }
+    /// One that writes to a job's window and stops with it.
+    func writer(_ d: Driver, _ transport: Transport, _ j: Job) async -> Writer {
+        Writer(driver: d, transport: transport, key: await apiKey(d), log: { j.log.append(TranscriptItem($0, $1, $2)) },
+               partial: { if let s = $0 { j.writing.add(s) } else { j.writing.clear() } }, detail: { j.detail = $0 }, running: { j.state == .running })
     }
 }

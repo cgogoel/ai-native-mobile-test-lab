@@ -83,6 +83,7 @@ struct AttackPathsView: View {
                 }.labelsHidden()
                 HStack { Button("Generate…") { generating = true }; Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
                 Button("Save a Copy to Downloads") { model.export(s.map) }.controlSize(.small)
+                if let m = s.map.made { Text("Written by \(m.model) in \(m.metrics.summary). \(m.unseen) of \(m.weaknesses) weaknesses have evidence that isn't in its input.").font(.callout).foregroundStyle(.secondary) }
                 if s.map.files.count < 2 { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
             }.padding(12)
             Divider()

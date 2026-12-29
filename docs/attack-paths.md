@@ -18,8 +18,19 @@ leads to the next. The Mac app's Attack Paths page tests both, and shows which p
 
 **Generate…** makes a report from scan files, an app file (`.apk`, `.ipa` or a split package), or both.
 
-1. Add the files. Scan files can be SARIF, MobSF, HAR, a CycloneDX SBOM, or another tool's JSON or CSV. They're
-   shortened first: every kind of issue with some of its places, and from recorded traffic only hosts and paths.
+1. Add the files. Give it everything a scanner made for the app, in as many files as it comes in. Each is recognized
+   by what's in it, not by its name:
+
+   | File | What the model gets |
+   |---|---|
+   | SARIF, MobSF JSON, or a JSON or CSV list of issues | Every kind of issue, with some of its places and code. For MobSF also exposed parts, links, permissions, addresses and functions used |
+   | HAR | Hosts, paths and result codes. Never headers, contents, or what follows a question mark |
+   | PCAP or PCAPNG | Who was contacted, on which port, and whether what was sent was encrypted. Never what was sent |
+   | CycloneDX or SPDX | The software in the app, and known flaws if it lists them |
+   | Other tables (CSV), such as permissions or domains | The rows |
+   | Anything else that's text | Its beginning, and a request to work out what it is |
+
+   Together they're cut to about 120,000 characters. Short files leave their room to long ones.
 2. Choose a skill, type what to look for, or both. Skills are kept on the Skills page.
 3. Choose a model, and press **Generate**. The result opens like any other report, and every path starts untested.
 

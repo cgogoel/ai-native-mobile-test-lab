@@ -113,7 +113,7 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
 | `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
 | `system/` | udev rules, systemd units, AppArmor fix |
-| `mac-app/` | Mac app (early version): set up the box, run captures, and check scanner findings. See [docs/mac-app.md](docs/mac-app.md) |
+| `mac-app/` | Mac app (early version): set up the box, run captures, check scanner findings, and have models write attack paths. See [docs/mac-app.md](docs/mac-app.md), and [docs/studies.md](docs/studies.md) for comparing models and scanners |
 | `client/` | Mac side: `phone-screen` (scrcpy over SSH), `wda-resign` (renews WebDriverAgent's signing), LM Studio MCP config |
 | `docs/` | Phone setup, Mac setup, troubleshooting, and the protocol for driving `lab-setup` from an app |
 

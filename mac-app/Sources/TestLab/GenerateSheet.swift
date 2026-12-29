@@ -11,6 +11,7 @@ struct GenerateSheet: View {
     @State private var request = PathRequest()
     @State private var driverID: UUID?
     @State private var choosing = false
+    @State private var kinds: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -19,10 +20,10 @@ struct GenerateSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Button("Add Files…") { choosing = true }
-                    Text("Scan files (SARIF, MobSF, HAR, SBOM, JSON, CSV) and one app (.apk or .ipa). Either is enough.").font(.callout).foregroundStyle(.secondary)
+                    Text("Any number of scan files about one app, and the app itself (.apk or .ipa). Either is enough. SARIF, MobSF, HAR, PCAP, CycloneDX, JSON and CSV are recognized by what's in them.").font(.callout).foregroundStyle(.secondary)
                 }
-                ForEach(request.scans.map(\.name), id: \.self) { n in row(n, "doc.text.magnifyingglass") { request.scans.removeAll { $0.name == n } } }
-                if let a = request.app { row(a.lastPathComponent, "app.dashed") { request.app = nil } }
+                ForEach(request.scans.map(\.name), id: \.self) { n in row(n, "doc.text.magnifyingglass", kinds[n] ?? "Reading…") { request.scans.removeAll { $0.name == n } } }
+                if let a = request.app { row(a.lastPathComponent, "app.dashed", "the app") { request.app = nil } }
                 if request.app?.pathExtension.lowercased() == "ipa", request.scans.isEmpty {
                     Problem("For an iPhone app the model sees settings, names and text, not the code. Adding a scan file gives better paths.")
                 }
@@ -33,7 +34,8 @@ struct GenerateSheet: View {
             TextEditor(text: $request.prompt).font(.body).padding(6).frame(height: 90)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.card)).overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
             Text(request.skill == nil ? "Say what to look for, or leave this empty to look for anything." : "Anything to add to the skill (optional).").font(.callout).foregroundStyle(.secondary)
-            HStack { Text("Model"); ModelPicker(id: $driverID); Spacer(); TextField("App ID", text: $request.appID, prompt: Text("App ID, if the files don't say")).textFieldStyle(.roundedBorder).frame(width: 240) }
+            HStack { Text("Model"); ModelPicker(id: $driverID); if driver?.kind == .claude { ClaudePicker(use: .paths, label: "").labelsHidden().fixedSize() }; Spacer(); TextField("App ID", text: $request.appID, prompt: Text("App ID, if the files don't say")).textFieldStyle(.roundedBorder).frame(width: 240) }
+            if driver?.kind == .claude { ClaudeNote(use: .paths) }
             Text(note).font(.callout).foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -43,7 +45,7 @@ struct GenerateSheet: View {
                 }.keyboardShortcut(.defaultAction).disabled(request.isEmpty || driver == nil || (request.app != nil && !model.features.appFiles))
             }
         }
-        .padding(22).frame(width: 600)
+        .padding(22).frame(width: 660)
         .onAppear { driverID = readyDrivers(model).first?.id }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in if case .success(let u) = r { add(u) } }
         .dropDestination(for: URL.self) { urls, _ in add(urls); return !urls.isEmpty }
@@ -54,8 +56,8 @@ struct GenerateSheet: View {
         guard let d = driver else { return app + "No model is chosen. See AI models on the Status page." }
         return app + (d.kind == .claude ? "Claude gets the scan's findings and the parts of the app it looks at. Use a local model to keep those on your own machines." : "The findings, and the parts of the app it looks at, go to \(d.name) at \(d.baseURL).")
     }
-    private func row(_ name: String, _ icon: String, _ remove: @escaping () -> Void) -> some View {
-        HStack { Image(systemName: icon).foregroundStyle(Color.lab); Text(name).lineLimit(1); Spacer(); Button("Remove", action: remove).controlSize(.small) }
+    private func row(_ name: String, _ icon: String, _ kind: String, _ remove: @escaping () -> Void) -> some View {
+        HStack { Image(systemName: icon).foregroundStyle(Color.lab); Text(name).lineLimit(1); Text(kind).font(.callout).foregroundStyle(.secondary).lineLimit(1); Spacer(); Button("Remove", action: remove).controlSize(.small) }
     }
     private func add(_ urls: [URL]) {
         for u in urls {
@@ -63,6 +65,8 @@ struct GenerateSheet: View {
             let access = u.startAccessingSecurityScopedResource(); defer { if access { u.stopAccessingSecurityScopedResource() } }
             guard let d = try? Data(contentsOf: u) else { model.message = "\(u.lastPathComponent) couldn't be read."; continue }
             request.scans.removeAll { $0.name == u.lastPathComponent }; request.scans.append((u.lastPathComponent, d))
+            let n = u.lastPathComponent; kinds[n] = nil
+            Task { let k = await Task.detached { ScanDigest.read(d, name: n, limit: 20_000).kind }.value; kinds[n] = k }
         }
     }
 }

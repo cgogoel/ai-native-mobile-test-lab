@@ -212,7 +212,7 @@ public enum ScanImport {
     static let names: [(field: String, words: [String])] = [
         ("title", ["title", "name", "issue", "finding", "vulnerability", "summary", "rulename", "checkname"]), ("severity", ["severity", "risk", "level", "criticality", "priority", "cvss", "cvssscore"]),
         ("detail", ["description", "detail", "details", "message", "evidence", "overview"]), ("rule", ["ruleid", "rule", "checkid", "type", "issuetype", "key", "id"]),
-        ("location", ["location", "file", "path", "filename", "component", "class", "url", "host"]), ("tool", ["tool", "scanner", "engine", "source", "analyzer"]), ("cwe", ["cwe", "cweid", "cwes"])]
+        ("location", ["location", "file", "files", "path", "filename", "component", "class", "url", "host"]), ("tool", ["tool", "scanner", "engine", "source", "analyzer"]), ("cwe", ["cwe", "cweid", "cwes"])]
     private static func plain(_ k: String) -> String { k.lowercased().filter { $0.isLetter || $0.isNumber } }
     /// Which key holds each field, judged from the first rows.
     static func columns(_ rows: [[String: JSONValue]]) -> [String: String] {
@@ -259,7 +259,13 @@ public enum ScanImport {
                            locations: text(get("location")).map { [$0] } ?? [], rule: c["rule"].map(plain) == "id" || c["rule"].map(plain) == "key" ? title : rule, tags: t)
         }
     }
+    /// A table that has something like a title or description in it.
     static func csv(_ data: Data) -> [[String: JSONValue]]? {
+        guard let out = csvRows(data) else { return nil }
+        let c = columns(out)
+        return c["title"] ?? c["detail"] == nil ? nil : out
+    }
+    static func csvRows(_ data: Data) -> [[String: JSONValue]]? {
         guard let s = String(data: data, encoding: .utf8), let first = s.split(whereSeparator: \.isNewline).first else { return nil }
         let sep: Character = first.filter { $0 == ";" }.count > first.filter { $0 == "," }.count ? ";" : first.contains("\t") ? "\t" : ","
         guard first.contains(sep) else { return nil }
@@ -278,8 +284,6 @@ public enum ScanImport {
         row.append(cell); if row.contains(where: { !$0.isEmpty }) { rows.append(row) }
         guard rows.count > 1 else { return nil }
         let head = rows[0].map { $0.trimmingCharacters(in: .whitespaces) }
-        let out = rows.dropFirst().map { r in Dictionary(zip(head, r).map { ($0, JSONValue.string($1)) }, uniquingKeysWith: { a, _ in a }) }
-        let c = columns(out)
-        return c["title"] ?? c["detail"] == nil ? nil : out
+        return rows.dropFirst().map { r in Dictionary(zip(head, r).map { ($0, JSONValue.string($1)) }, uniquingKeysWith: { a, _ in a }) }
     }
 }

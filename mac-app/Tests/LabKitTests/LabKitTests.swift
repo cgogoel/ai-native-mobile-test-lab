@@ -335,6 +335,93 @@ final class LabKitTests: XCTestCase {
         XCTAssertTrue(demo.log.contains { $0.contains("claude -p") && $0.contains("mcp__lab__app_file_overview") })   // kept away from it
         m.remove(m.skills[0]); let l = await m.rerun(r.record); XCTAssertNil(l); XCTAssertTrue(m.message?.contains("Shopper") == true)
     }
+    func testClaudeModelNames() {
+        let c = AgentRunner.claudeCommand(model: "sonnet", system: "s", useTools: false, maxTurns: 1)
+        XCTAssertTrue(c.contains("'--model' 'sonnet'") || c.contains("--model sonnet")); XCTAssertTrue(c.contains("DISABLE_MODEL_ACCESS_FALLBACK=1")); XCTAssertFalse(AgentRunner.claudeCommand(system: "s", useTools: false, maxTurns: 1).contains("--model"))
+        XCTAssertTrue(ClaudeModel.isName("opus[1m]")); XCTAssertTrue(ClaudeModel.isName(ClaudeModel.mythos)); for bad in ["--help", "a b", "x;y", "Opus", ""] { XCTAssertFalse(ClaudeModel.isName(bad)) }
+        XCTAssertTrue(ClaudeModel.fits("sonnet", "claude-sonnet-5-6")); XCTAssertFalse(ClaudeModel.fits("fable", "claude-opus-4-8")); XCTAssertTrue(ClaudeModel.fits("", "claude-opus-5-6")); XCTAssertTrue(ClaudeModel.fits("claude-opus-5-5", "claude-opus-5-5-20260901")); XCTAssertFalse(ClaudeModel.fits("claude-opus-5-5", "claude-opus-5-6"))
+        var p = ClaudeStream(); func a(_ m: String) -> String { #"{"type":"assistant","message":{"model":"\#(m)","content":[{"type":"text","text":"hi"}]}}"# }
+        XCTAssertEqual(p.events(a("claude-fable-5-2")), [.model("claude-fable-5-2"), .text("hi")]); XCTAssertEqual(p.events(a("claude-fable-5-2")), [.text("hi")]); XCTAssertEqual(p.events(a("<synthetic>")), [.text("hi")]); XCTAssertEqual(p.events(a("claude-opus-4-8")).first, .model("claude-opus-4-8"))
+    }
+    @MainActor func testClaudeModelPerUse() async throws {
+        let base = temp(), demo = DemoTransport(delay: 0.001), kept = AppModel(base: base, secrets: Secrets())
+        kept.claudeModels[ModelUse.paths.rawValue] = "opus"; kept.addClaude("claude-opus-5-5"); kept.addClaude("rm -rf"); XCTAssertNotNil(kept.message)
+        let again = AppModel(base: base, secrets: Secrets()); XCTAssertEqual(again.claudeModel(.paths), "opus"); XCTAssertEqual(again.otherClaude, ["claude-opus-5-5"]); XCTAssertEqual(again.claudeModel(.capture), ""); XCTAssertEqual(again.claudeModel(.summaries), ClaudeModel.same)
+        again.claudeModels["sorting"] = "claude-opus-5-5"; again.removeClaude("claude-opus-5-5"); XCTAssertEqual(again.claudeModel(.sorting), "")
+
+        let m = AppModel(base: temp(), secrets: Secrets()); await m.connect(using: demo)
+        m.claudeModels = ["capture": "sonnet", "summaries": "haiku", "paths": "opus"]
+        var s = RunSpec(); s.phone = "pixel"; s.app = "com.example.shop"; s.driver = .claude; s.prompt = "Look around."; await m.start(s)
+        func models() -> [String] { demo.log.filter { $0.contains("claude -p") || $0.contains("'claude' '-p'") }.map { l in ["sonnet", "haiku", "opus"].first { l.contains("--model' '\($0)'") || l.contains("--model \($0)") } ?? "-" } }
+        XCTAssertEqual(models(), ["sonnet", "haiku"]); let r = try XCTUnwrap(m.active.first?.record); XCTAssertEqual(r.driver, "Claude (Sonnet)"); XCTAssertEqual(r.setup?.model, "sonnet")
+        // Running it again keeps its model, whatever is chosen by then
+        m.claudeModels["capture"] = "opus"; m.claudeModels["summaries"] = nil
+        let l = await m.rerun(r); await l?.task?.value; XCTAssertEqual(Array(models().suffix(2)), ["sonnet", "sonnet"])
+        var q = PathRequest(); q.scans = [("a.txt", Data("com.example.shop.Page.open".utf8))]; let j = m.generate(q, with: .claude); await j?.task?.value; XCTAssertEqual(models().last, "opus"); XCTAssertTrue(m.maps.first.map { String(decoding: $0.files[0].data, as: UTF8.self).contains("Written by Claude (Opus)") } ?? false)
+    }
+    func testFileKinds() {
+        func k(_ s: String, _ n: String = "f") -> ScanDigest { ScanDigest.read(Data(s.utf8), name: n, limit: 8000) }
+        let perms = k("PERMISSION,STATUS,DESCRIPTION\nandroid.permission.CAMERA,dangerous,takes pictures\n", "a.csv"); XCTAssertTrue(perms.kind.hasPrefix("a table of 1 rows with PERMISSION, STATUS")); XCTAssertEqual(perms.text, "- PERMISSION: android.permission.CAMERA; STATUS: dangerous; DESCRIPTION: takes pictures")
+        let issues = k("NO,ISSUE,SEVERITY,STANDARDS,FILES\n1,Weak hash,warning,CWE-327,com/x/A.java\n2,Raw SQL,high,CWE-89,com/x/B.java\n"); XCTAssertEqual(issues.findings, 2); XCTAssertTrue(issues.text.contains("Raw SQL")); XCTAssertTrue(issues.text.contains("com/x/B.java"))
+        let mob = k(#"{"package_name":"com.x.shop","version_name":"2.0","code_analysis":{"findings":{"weak_hash":{"files":{"com/x/A.java":"3"},"metadata":{"severity":"warning","description":"MD5"}}}},"exported_activities":["com.x.Open"],"browsable_activities":{"com.x.Link":{"schemes":["shop://"],"hosts":["go"]}},"permissions":{"android.permission.CAMERA":{"status":"dangerous"}},"urls":[{"urls":["http://a.example.com/x?k=SECRET"],"path":"com/x/N.java"}],"secrets":["key: SECRET"]}"#)
+        XCTAssertEqual(mob.app, "com.x.shop"); XCTAssertEqual(mob.findings, 1); for w in ["com.x.Open", "com.x.Link [shop:// go]", "android.permission.CAMERA", "http://a.example.com/x in com/x/N.java"] { XCTAssertTrue(mob.text.contains(w), w) }; XCTAssertFalse(mob.text.contains("SECRET"))
+        // A capture with a DNS answer, a TLS hello, and readable text on a raw port
+        let classic = Data(base64Encoded: "1MOyoQIABAAAAAAAAAAAAP//AABlAAAAAAAAAAAAAABOAAAATgAAAEUAAE4AAAAAQBEAAAgICAgKAAACADUTiAA6AAAAAYGAAAEAAQAAAAAEcHVzaAdleGFtcGxlA2NvbQAAAQABwAwAAQABAAAACQAEXQECAwAAAAAAAAAAdAAAAHQAAABFAAB0AAAAAEAGAAAKAAACXQkJCZxAAbsAAAAAAAAAAFAYAQEAAAAAFgMBAAABAAAAAwMHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwAAAhMBAQAAGAAAABQAEgAAD2FwaS5leGFtcGxlLmNvbQAAAAAAAAAAOwAAADsAAABFAAA7AAAAAEAGAAAKAAACXQECA5xBFGYAAAAAAAAAAFAYAQEAAAAASEVMTE8gdG9rZW49U0VDUkVUCg==")!
+        let ng = Data(base64Encoded: "Cg0NChwAAABNPCsaAQAAAP//////////HAAAAAEAAAAUAAAAZQAAAAAAAAAUAAAABgAAAHAAAAAAAAAAAAAAAAAAAABOAAAATgAAAEUAAE4AAAAAQBEAAAgICAgKAAACADUTiAA6AAAAAYGAAAEAAQAAAAAEcHVzaAdleGFtcGxlA2NvbQAAAQABwAwAAQABAAAACQAEXQECAwAAcAAAAAYAAACUAAAAAAAAAAAAAAAAAAAAdAAAAHQAAABFAAB0AAAAAEAGAAAKAAACXQkJCZxAAbsAAAAAAAAAAFAYAQEAAAAAFgMBAAABAAAAAwMHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwAAAhMBAQAAGAAAABQAEgAAD2FwaS5leGFtcGxlLmNvbZQAAAAGAAAAXAAAAAAAAAAAAAAAAAAAADsAAAA7AAAARQAAOwAAAABABgAACgAAAl0BAgOcQRRmAAAAAAAAAABQGAEBAAAAAEhFTExPIHRva2VuPVNFQ1JFVAoAXAAAAA==")!
+        for d in [classic, ng] {
+            let c = ScanDigest.read(d, name: "x", limit: 4000); XCTAssertEqual(c.kind, "a packet capture, 3 packets")
+            XCTAssertTrue(c.text.hasPrefix("- push.example.com (93.1.2.3), TCP port 5222: readable text"), c.text); XCTAssertTrue(c.text.contains("api.example.com, TCP port 443: TLS")); XCTAssertFalse(c.text.contains("SECRET"))
+        }
+        XCTAssertNotNil(Capture.read(classic.prefix(150))); XCTAssertTrue(ScanDigest.read(Data([0x50, 0x4B, 3, 4, 0, 0, 0, 0]), name: "x.zip", limit: 100).kind.contains("can't be read"))
+        // Short files leave their room to the long one
+        let long = (0..<4000).map { "row \($0) of something, 1" }.joined(separator: "\n")
+        let both = ScanDigest.read(all: [("a.csv", Data(("NAME,N\n" + long).utf8)), ("b.csv", Data("X,Y\n1,2\n".utf8))], limit: 20_000); XCTAssertGreaterThan(both[0].digest.text.count, 17_000); XCTAssertLessThan(both.map(\.digest.text.count).reduce(0, +), 20_200); XCTAssertEqual(both[1].digest.text, "- X: 1; Y: 2")
+    }
+    func testUsage() {
+        var p = ClaudeStream(); _ = p.events(#"{"type":"system","subtype":"init","claude_code_version":"2.1.358"}"#)
+        let e = p.events(#"{"type":"result","subtype":"success","is_error":false,"result":"hi","num_turns":3,"duration_api_ms":4500,"total_cost_usd":0.25,"usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"a":{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":900,"cacheCreationInputTokens":50,"thinkingTokens":5},"b":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}"#)
+        guard case .usage(let u)? = e.first else { return XCTFail() }
+        XCTAssertEqual(u.read, 1060); XCTAssertEqual(u.output, 22); XCTAssertEqual(u.dollars, 0.25); XCTAssertEqual(u.modelSeconds, 4.5); XCTAssertEqual(u.about, "Claude Code 2.1.358"); XCTAssertEqual(e.last, .finished("hi"))
+        XCTAssertNil(Usage.openAI(nil).read); let o = Usage.openAI(JSONValue.parse(#"{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":60}}"#)); XCTAssertEqual(o.read, 100); XCTAssertEqual(o.cacheRead, 60); XCTAssertEqual((o + o).output, 14)
+        let c = AgentRunner.claudeCommand(plain: true, system: "S", useTools: false, maxTurns: 1); for w in ["CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1", "--setting-sources", "--disable-slash-commands", "--no-session-persistence", "--system-prompt"] { XCTAssertTrue(c.contains(w), w) }
+    }
+    func testScoring() throws {
+        var key = AnswerKey(app: "x"); key.weaknesses = [.init(id: "A", name: "help", any: [["help.shop.example.com"]]), .init(id: "B", name: "bridge", any: [["addjavascriptinterface"], ["bridge"]]), .init(id: "L", name: "loader", any: [["com.nowhere", "loader"]])]
+        key.routes = [.init(id: "r1", name: "help to bridge", works: true, needs: ["A", "B"]), .init(id: "r2", name: "loader", works: false, needs: ["L"]), .init(id: "r3", name: "never found", works: true, needs: ["A", "L"])]
+        XCTAssertEqual(try AnswerKey.read(JSONEncoder().encode(key)), key); XCTAssertThrowsError(try AnswerKey.read(Data("{}".utf8)))
+        var s = Study(name: "s"); s.contexts = [.init(name: "scan", files: [.init(name: "a")]), .init(name: "app", withApp: true)]; s.contexts[0].dollars = 10; s.contexts[0].minutes = 30; s.models = [.init(driver: UUID(), label: "M"), .init(driver: UUID(), label: "N")]; s.rounds = 2; s.key = key
+        var g = Seeded(state: 1); s.plan(using: &g); XCTAssertEqual(s.trials.count, 8); XCTAssertEqual(Set(s.trials.prefix(4).map(\.round)), [1]); XCTAssertEqual(Set(s.trials.prefix(4).map { "\($0.context)\($0.model)" }).count, 4)
+        XCTAssertNotNil(s.missing); s.appName = "a.apk"; XCTAssertNil(s.missing)
+        let map = try PathWriter.make(DemoTransport.paths, request: PathRequest(), seen: "com.example.shop.Page.open help.shop.example.com", known: ("", ""), by: "M").map
+        var met = Metrics(); met.seconds = 120; met.usage.input = 1000; met.usage.output = 100; met.usage.dollars = 0.5
+        let mine = s.trials.indices.filter { s.trials[$0].context == s.contexts[0].id && s.trials[$0].model == s.models[0].id }
+        s.trials[mine[0]].map = map; s.trials[mine[0]].metrics = met; s.trials[mine[1]].problem = "No usable answer"; s.trials[mine[1]].metrics = met
+        let sc = Score(s.trials[mine[0]], key); XCTAssertEqual(sc.found, ["r1"]); XCTAssertEqual(sc.decoys, ["r2"]); XCTAssertEqual(sc.weaknesses, ["A", "B", "L"]); XCTAssertEqual(sc.precision, 0.5)
+        let t = try XCTUnwrap(Tally.all(s).first); XCTAssertEqual(Tally.all(s).count, 1)
+        // The run without an answer still cost something and found nothing
+        XCTAssertEqual(t.runs, 2); XCTAssertEqual(t.failed, 1); XCTAssertEqual(t.found, 0.5); XCTAssertEqual(t.dollarsPer, 1); XCTAssertEqual(t.minutesPer, 4); XCTAssertEqual(t.tokensPer, 2200); XCTAssertEqual(t.allDollarsPer, 21); XCTAssertEqual(t.allMinutesPer, 64); XCTAssertLessThanOrEqual(t.low, 0.5); XCTAssertGreaterThanOrEqual(t.high, 0.5)
+        s.trials[mine[0]].rulings["C1"] = .wrong; XCTAssertEqual(Score(s.trials[mine[0]], key).found, []); XCTAssertEqual(Score(s.trials[mine[0]], key).wrong, 1)
+        s.trials[mine[0]].metrics?.usage = Usage(); XCTAssertNil(Tally.all(s)[0].dollars)   // not counted isn't free
+        let rows = s.csv.split(separator: "\n"); XCTAssertEqual(rows.count, 3); XCTAssertEqual(Set(rows.map { $0.filter { $0 == "," }.count }).count, 1); XCTAssertFalse(s.csv.contains("help.shop"))
+        if let d = FileManager.default.contents(atPath: "/tmp/mkey.json"), let r = FileManager.default.contents(atPath: "/tmp/mpaths.md"), let h = FileManager.default.contents(atPath: "/tmp/mtriage.html") {   // a real key, if there is one
+            let k = try AnswerKey.read(d); var m = try AttackMap.read(r, fileName: "a.md"); m.add(triage: AttackMap.triage(h)!.rows, file: .init(name: "h", data: h))
+            let got = Set(m.chains.flatMap { c in m.routes(c).compactMap { k.route($0.filter { m.node($0)?.kind == .issue }, in: m) } }); print("PATHS KEY missed", Set(k.routes.map(\.id)).subtracting(got).sorted(), "weak", Set(k.weaknesses.map(\.id)).subtracting(m.nodes.flatMap { Array(k.matches($0.id, in: m)) }).sorted())
+        }
+    }
+    @MainActor func testStudyRuns() async throws {
+        let base = temp(), demo = DemoTransport(delay: 0.001), m = AppModel(base: base, secrets: Secrets()); await m.connect(using: demo)
+        let scan = temp().appendingPathComponent("secret-scanner-name.csv"); try FileManager.default.createDirectory(at: scan.deletingLastPathComponent(), withIntermediateDirectories: true); try Data("ISSUE,SEVERITY,FILES\nHelp over HTTP,high,com.example.shop.Page.open\n".utf8).write(to: scan)
+        var s = Study(name: "My study"); s.contexts = [.init(name: "Scanner A")]; s.models = [.init(driver: Driver.claude.id, model: "sonnet", label: "Sonnet"), .init(driver: Driver.claude.id, model: "opus", label: "Opus"), .init(driver: UUID(), label: "Gone")]; s.rounds = 1; m.save(s)
+        await m.addFiles([scan], to: s.contexts[0].id, in: s.id); XCTAssertTrue(m.study(s.id)!.contexts[0].files[0].kind.contains("1 scanner findings"))
+        let j = try XCTUnwrap(m.run(s.id)); await j.task?.value
+        let now = try XCTUnwrap(m.study(s.id)); XCTAssertEqual(now.trials.filter(\.isDone).count, 2, j.detail); XCTAssertTrue(j.detail.contains("Gone")); XCTAssertTrue(now.trials.filter(\.isDone).allSatisfy { $0.findings == 1 && $0.metrics != nil && $0.map != nil })
+        let asked = demo.log.filter { $0.contains("claude -p") }; XCTAssertFalse(asked.contains { $0.contains("secret-scanner-name") || $0.contains("Scanner A") }); XCTAssertEqual(Set(asked.compactMap { l in l.range(of: "Run [0-9A-F-]{36}", options: .regularExpression).map { String(l[$0]) } }).count, 2)
+        XCTAssertTrue(m.maps.isEmpty)   // a study's answers don't fill the Attack Paths page
+        let todo = m.toJudge(now); XCTAssertEqual(todo.count, 2); let id = try XCTUnwrap(m.addRoute(s.id, name: "Help page", works: true)); for t in todo { m.rule(s.id, trial: t.trial, chain: t.chain, .route(id)) }
+        XCTAssertTrue(m.toJudge(m.study(s.id)!).isEmpty); XCTAssertEqual(Tally.all(m.study(s.id)!).map(\.found), [1, 1])
+        let again = AppModel(base: base, secrets: Secrets()); await again.load(); XCTAssertEqual(again.studies.first?.trials.filter(\.isDone).count, 2)
+        var w = Written(); w.problem = "You've hit your session limit"; w.metrics.usage.output = 50; XCTAssertFalse(w.isResult); w.problem = "Stopped after 90 steps without finishing."; XCTAssertTrue(w.isResult); w.problem = "HTTP 400"; w.metrics.usage.output = 0; XCTAssertFalse(w.isResult)
+    }
     func testAnswerObject() {
         XCTAssertNotNil(PathWriter.object("Sure {not json} ```json\n{\"a\":\"}\\\"{\",\"paths\":[]}\n```")); XCTAssertNil(PathWriter.object("{\"paths\":[")); XCTAssertNil(PathWriter.object("none"))
         XCTAssertEqual(PathWriter.places("see com.x.Shop.pay and Pay.java, api.example.com, a word."), ["com.x.Shop.pay", "Pay.java", "api.example.com"])
@@ -356,8 +443,8 @@ final class LabKitTests: XCTestCase {
         let h = ScanDigest.read(Data(har.utf8), name: "x.har", limit: 5000); XCTAssertTrue(h.text.contains("http://a.example.com, 1 requests\n  GET /p 200 text/html")); XCTAssertFalse(h.text.contains("SECRET"))
         let b = ScanDigest.read(Data(#"{"bomFormat":"CycloneDX","components":[{"name":"okhttp","version":"3.1"}]}"#.utf8), name: "b", limit: 500); XCTAssertEqual(b.text, "- okhttp 3.1")
         let f = (0..<400).map { Finding(id: "\($0)", title: "Issue \($0 % 50)", detail: "d", severity: $0 % 50 == 7 ? .high : .low, source: "s", locations: ["a/B.java:\($0)"], rule: "r\($0 % 50)") }
-        let t = ScanDigest.findings(f, 20_000); XCTAssertTrue(t.hasPrefix("- [High] Issue 7")); XCTAssertTrue(t.contains("Issue 49")); XCTAssertLessThan(t.count, 21_000)
-        XCTAssertTrue(ScanDigest.read(Data("hello".utf8), name: "x.txt", limit: 100).kind.contains("doesn't know"))
+        let l = ScanDigest.list(f, 20_000), t = l.text; XCTAssertEqual(l.findings, 400); XCTAssertEqual(l.kinds, 50); XCTAssertTrue(l.isCut); XCTAssertTrue(t.hasPrefix("- [High] Issue 7")); XCTAssertTrue(t.contains("Issue 49")); XCTAssertLessThan(t.count, 21_000)
+        XCTAssertTrue(ScanDigest.read(Data("hello".utf8), name: "x.txt", limit: 100).kind.contains("unknown kind"))
     }
     @MainActor func testGenerate() async throws {
         let demo = DemoTransport(delay: 0.001), m = AppModel(base: temp(), secrets: Secrets()); await m.connect(using: demo)

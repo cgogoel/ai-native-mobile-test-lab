@@ -108,7 +108,22 @@ or `.zip` file, or write one there. Choose whether it's offered for tests, for [
 
 ## Models
 
-**Claude** runs on the box. Any server that speaks the OpenAI chat format, such as LM Studio or Ollama, can be added
+**Claude** runs on the box. You can choose a different Claude model for traffic captures, finding validation, sorting
+findings, writing attack paths and test summaries, where you start each one or all together under **Models…** on the
+Status page:
+
+- Opus, Sonnet, Haiku and Fable mean the newest of each that the box's Claude Code knows. To stay on one version,
+  add its full name there.
+- Mythos is limited to organizations Anthropic has verified. Fable can use paid usage credits.
+- **Try Them** asks each chosen model a short question, to see whether the account on the box may use it.
+- A test says which model answered. Claude's safeguards can hand a request to another model, and the output says so.
+- Run Again uses the model the test used the first time.
+- Every test and generated report says what it took: time, tokens read and written, list price and tool calls.
+
+No model gets anything from earlier work. Claude Code runs without its memory, `CLAUDE.md` files, settings, hooks,
+skills or saved sessions. To compare models, see [Studies](studies.md).
+
+Any server that speaks the OpenAI chat format, such as LM Studio or Ollama, can be added
 on the Status page. The app passes its tool calls to the box.
 
 **bot.dev** serves a model picked for your Mac's memory ([bot.dev/local](https://bot.dev/local)). Once its `botdev`
