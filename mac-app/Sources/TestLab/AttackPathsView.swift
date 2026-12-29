@@ -30,7 +30,7 @@ struct AttackPathsView: View {
             if let map { page(PathState(map, runs: model.runs)) } else { empty }
         }
         .navigationTitle("Attack Paths")
-        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "md") ?? .data, .html, .data], allowsMultipleSelection: true) { r in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "md") ?? .data, .json, .html, .data], allowsMultipleSelection: true) { r in
             if case .success(let urls) = r { read(urls) }
         }
         .dropDestination(for: URL.self) { urls, _ in read(urls); return !urls.isEmpty }
@@ -44,7 +44,7 @@ struct AttackPathsView: View {
     private var empty: some View {
         VStack(spacing: 14) {
             ContentUnavailableView("Import or generate attack paths", systemImage: "point.topleft.down.to.point.bottomright.curvepath",
-                                   description: Text("Choose the attack path report (.md). Add its triage page (.html) too, if there is one: it says which hosts and code each weakness is about. Or have a model write one from scan files or the app itself."))
+                                   description: Text("Choose an attack path result (.json), or a report (.md) with its triage page (.html), if there is one: that says which hosts and code each weakness is about. Or have a model write one from scan files or the app itself."))
             HStack {
                 Button("Choose Files…") { importing = true }.buttonStyle(.borderedProminent)
                 Button("Generate…") { generating = true }
@@ -84,7 +84,7 @@ struct AttackPathsView: View {
                 HStack { Button("Generate…") { generating = true }; Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
                 Button("Save a Copy to Downloads") { model.export(s.map) }.controlSize(.small)
                 if let m = s.map.made { Text("Written by \(m.model) in \(m.metrics.summary). \(m.unseen) of \(m.weaknesses) weaknesses have evidence that isn't in its input.").font(.callout).foregroundStyle(.secondary) }
-                if s.map.files.count < 2 { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
+                if s.map.files.count < 2, s.map.files.first?.name.lowercased().hasSuffix(".json") != true { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
             }.padding(12)
             Divider()
             List(selection: Binding<String?>(get: { chain ?? "all" }, set: { pick($0 == "all" ? nil : $0) })) {

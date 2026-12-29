@@ -242,7 +242,7 @@ struct Settings: Codable {
     public func prepare(_ m: AttackMap, chain: String? = nil) {
         let c = m.chain(chain), pieces = c.map { m.pieces(in: $0) } ?? m.pieces
         bench.put(pieces.map(\.finding), reports: m.files.map { ($0.name, $0.data) })
-        draft.kind = .validation
+        draft.kind = .validation; draft.prompt = ""   // what was typed for another path isn't about this one
         if !m.app.isEmpty { draft.app = m.app }
         draft.alter = features.alter && pieces.contains { [.codeLoaded, .bridge, .testDocument].contains($0.finding.check) }
         draft.label = c.map { "\(m.title) \($0.id)" } ?? "\(m.title) paths"

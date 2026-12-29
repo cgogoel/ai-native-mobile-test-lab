@@ -318,6 +318,14 @@ final class LabKitTests: XCTestCase {
         let f = try await Skill.open(k)
         XCTAssertEqual(f.files, [.init(path: "references/a.md", text: "more")]); XCTAssertEqual(f.skipped, ["scripts/x.py"]); XCTAssertTrue(f.block.contains("more")); XCTAssertFalse(f.block.contains("secret"))
 
+        // Reached by another name, as a Mac's temporary folder is, and zipped with its folder or without
+        let alias = d.appendingPathComponent("alias"); try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: k)
+        XCTAssertEqual(try Skill.folder(alias, name: "x").files, f.files)
+        for (n, from, what) in [("a.skill", d, "my skill"), ("b.skill", k, ".")] {
+            let z = await runProcess("/bin/sh", ["-c", "cd \"$1\" && python3 -m zipfile -c \"$2\" \"$3\"", "sh", from.path, d.appendingPathComponent(n).path, what], timeout: 30); guard z.ok else { continue }
+            let s = try await Skill.open(d.appendingPathComponent(n)); XCTAssertEqual(s.name, "triage"); XCTAssertTrue(s.files.contains(.init(path: "references/a.md", text: "more"))); XCTAssertEqual(s.skipped, ["scripts/x.py"])
+        }
+
         let m = await AppModel(base: d.appendingPathComponent("app"), secrets: Secrets())
         _ = await m.importSkills([k]); let first = await m.skills[0].id
         _ = await m.importSkills([k]); let n = await m.skills.count, again = await m.skills[0].id
@@ -420,6 +428,32 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(b.text, "- Known flaw CVE-2021-1 (high) in okhttp\n- g okhttp 4\n- okio"); XCTAssertEqual(b.findings, 0)
         XCTAssertThrowsError(try ScanImport.parse(Data(parts.utf8), fileName: "s.json"))
         XCTAssertEqual(ScanDigest.read(Data(#"{"log":{"entries":[]}}"#.utf8), name: "t", limit: 100).text, "(No requests were recorded.)")
+    }
+    /// One JSON file with findings, chains and the graph.
+    func testPathResult() throws {
+        let j = #"""
+        {"app":{"name":"Shop","package":"com.example.shop","version":"2.1 (versionCode 7)"},
+         "findings":[{"id":"F1","rank":1,"title":"Help page over plain HTTP","component":"com.example.shop.Help","root_cause":"Loads http://help.shop.example.com","evidence":["Help.onCreate: 'http://help.shop.example.com/'"],"severity":"Critical","validation_status":"Plausible","gives":"The page"},
+                     {"id":"F2","rank":2,"title":"Application is debuggable","component":"Manifest","root_cause":"debuggable=true","evidence":["AndroidManifest.xml"],"severity":"Low"},
+                     {"id":"F3","rank":3,"title":"Exported activity Pay opens without a login","component":"com.example.shop.Pay, exported","root_cause":"No check","evidence":["AndroidManifest.xml: exported=true"],"severity":"Medium"},
+                     {"id":"F4","rank":10,"title":"On no path","severity":"High"}],
+         "chains":[{"id":"C1","rank":1,"short":"From the network","objective_node":"O1","links":["F1","F3"],"impact_level":"High","status":"Supported","prerequisites":"A shared network"},
+                   {"id":"C2","rank":2,"short":"From another app","objective_node":"O1","links":["F2","F3"]},{"id":"C3","short":"Leads nowhere","objective_node":"O1","links":["F4"]}],
+         "graph":{"nodes":[{"id":"E1","kind":"attacker","label":"On the network"},{"id":"E2","kind":"attacker","label":"Other app"},{"id":"I1","kind":"finding","finding":"F1","rank":1,"label":"Help page"},{"id":"I2","kind":"finding","finding":"F2","rank":2,"label":"Debuggable build"},{"id":"I3","kind":"finding","finding":"F3","rank":3,"label":"Pay screen"},{"id":"O1","kind":"objective","label":"A payment"}],
+                  "edges":[{"from":"E1","to":"I1","chains":["C1"]},{"from":"E2","to":"I2","chains":["C2"]},{"from":"E2","to":"I3","chains":["C2"]},{"from":"I1","to":"I3","chains":["C1"]},{"from":"I2","to":"I3","chains":["C2"]},{"from":"I3","to":"O1","chains":["C1","C2"]},{"from":"I3","to":"missing"}]},
+         "validation_plan":[{"chain":"C1","transition":"position to #1","condition":"It leaves over plain HTTP"},{"chain":"C1","transition":"#1 to #3","condition":"The page can open it"},{"chain":"C2","transition":"#2 or #1 to #3","condition":"x"},{"chain":"C9","transition":"#1 to #2","condition":"x"}]}
+        """#
+        let m = try AttackMap.read(Data(j.utf8), fileName: "r.json")
+        XCTAssertEqual([m.title, m.app, m.version], ["Shop", "com.example.shop", "2.1"]); XCTAssertEqual(m.chains.map(\.id), ["C1", "C2"])
+        // E2 to I3 belongs to C2 only, so it's no way into C1
+        XCTAssertEqual(m.routes(m.chains[0]), [["E1", "I1", "I3", "O1"]]); XCTAssertEqual(m.routes(m.chains[1]).count, 2)
+        func p(_ id: String) -> AttackMap.Piece { m.pieces.first { $0.id == id }! }
+        XCTAssertEqual(p("I1").finding.check, .cleartext); XCTAssertEqual(p("I1").finding.hosts, ["help.shop.example.com"]); XCTAssertEqual(p("I1").finding.severity, .high); XCTAssertEqual(p("I1").claim, "Plausible")
+        XCTAssertEqual(p("I3").finding.check, .exportedComponent)
+        XCTAssertEqual([p("C1.1"), p("C1.2"), p("C2.1")].map(\.node), ["I1", "I1", "I2"]); XCTAssertEqual(p("C1.1").finding.check, .cleartext); XCTAssertNil(p("C1.2").finding.check); XCTAssertEqual(p("C1.2").title, "Help page to Pay screen"); XCTAssertEqual(p("C1.1").finding.context, "A shared network")
+        XCTAssertEqual(m.pieces.count, 6); XCTAssertEqual(try JSONDecoder().decode(AttackMap.self, from: JSONEncoder().encode(m)), m)
+        XCTAssertThrowsError(try AttackMap.read(Data(#"{"a":1}"#.utf8), fileName: "x.json")) { XCTAssertTrue($0.localizedDescription.contains("isn't an attack path result")) }
+        XCTAssertThrowsError(try AttackMap.read(Data(#"{"findings":[],"chains":[],"graph":{"nodes":[],"edges":[]},"no_chains_reason":"Nothing links up."}"#.utf8), fileName: "x.json")) { XCTAssertTrue($0.localizedDescription.contains("Nothing links up")) }
     }
     /// Noting which model answered must not read a run's record while changing it. On a Mac that stops the whole app.
     @MainActor func testNotingTheModel() {

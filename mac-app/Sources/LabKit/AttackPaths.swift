@@ -16,6 +16,8 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
     public struct Edge: Codable, Equatable, Identifiable, Hashable, Sendable {
         public var from: String, to: String
         public var label = ""
+        /// The paths it belongs to, when the report says. nil means any path with both its ends.
+        public var chains: [String]?
         public var id: String { from + ">" + to }
     }
     /// One thing to show: that a weakness is real, or that a hand-off works.
@@ -28,6 +30,8 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
         /// What the report says about it. Never counted as a result.
         public var claim = ""
         public var finding: Finding
+        /// The report itself said which weakness a hand-off leaves, so it isn't worked out from its words.
+        public var placed: Bool?
         public var isHandOff: Bool { chain != nil }
     }
     public struct Chain: Codable, Equatable, Identifiable, Sendable {
@@ -69,7 +73,7 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
         func walk(_ path: [String]) {
             guard out.count < 200, let at = path.last else { return }
             if goals.contains(at) { out.append(path); return }
-            for e in next[at] ?? [] where !path.contains(e.to) && (goals.contains(e.to) || node(e.to)?.kind == .issue && (allowed.isEmpty || allowed.contains(e.to))) { walk(path + [e.to]) }
+            for e in next[at] ?? [] where !path.contains(e.to) && e.chains?.contains(c.id) != false && (goals.contains(e.to) || node(e.to)?.kind == .issue && (allowed.isEmpty || allowed.contains(e.to))) { walk(path + [e.to]) }
         }
         for n in nodes where n.kind == .entry { walk([n.id]) }
         return out
@@ -178,16 +182,15 @@ extension AttackMap {
     /// An attack path report in Markdown. docs/attack-paths.md describes the parts it needs.
     public static func read(_ data: Data, fileName: String) throws -> AttackMap {
         guard let text = String(data: data, encoding: .utf8) else { throw LabError("\(fileName) isn't text.") }
+        if let j = JSONValue.parse(data) { return try result(j, data, fileName) }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         // The graph with the most in it is the one of all paths
         let graphs = blocks(lines).map(graph)
         guard let g = graphs.max(by: { $0.edges.count < $1.edges.count }), !g.edges.isEmpty else { throw LabError("\(fileName) has no attack graph in it. It needs a Mermaid flowchart; see docs/attack-paths.md.") }
-        var h: UInt64 = 0xcbf29ce484222325
-        for b in data { h = (h ^ UInt64(b)) &* 0x100000001b3 }
         let about = first(#"[Pp]ackage `([A-Za-z0-9._-]+)`"#, text) ?? first(#"[Bb]undle(?: ID)? `([A-Za-z0-9._-]+)`"#, text) ?? ""
         let heading = lines.first { $0.hasPrefix("# ") }.map { String($0.dropFirst(2)) } ?? (fileName as NSString).deletingPathExtension
         let name = heading.replacingOccurrences(of: #"\s*[:–—-]?\s*attack (paths?|chains?)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
-        var m = AttackMap(id: String(h, radix: 16), title: name.isEmpty ? heading : name, app: about, version: first(#"[Vv]ersion ([0-9]+(?:\.\w+)*)"#, text) ?? "", nodes: g.nodes, edges: g.edges, chains: [], pieces: [])
+        var m = AttackMap(id: mark(data), title: name.isEmpty ? heading : name, app: about, version: first(#"[Vv]ersion ([0-9]+(?:\.\w+)*)"#, text) ?? "", nodes: g.nodes, edges: g.edges, chains: [], pieces: [])
         m.files = [File(name: fileName, data: data)]
 
         for row in table(lines, with: ["issue", "gives"]) {
@@ -203,6 +206,78 @@ extension AttackMap {
             let title = get("transition").isEmpty ? get("condition") : get("transition")
             m.pieces.append(Piece(id: "\(c.id).\(count[c.id]!)", node: "", chain: c.id, title: title, condition: get("condition"), source: get("evidence"),
                                   possibleIf: get("possible"), holdsIf: get("control"), claim: get("status"), finding: Finding(id: "", title: title, detail: "", severity: .info, source: "")))
+        }
+        m.settle()
+        return m
+    }
+
+    private static func mark(_ d: Data) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in d { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        return String(h, radix: 16)
+    }
+
+    /// The same report as one JSON file: findings, chains and the graph, with everything the two other files hold between them.
+    static func result(_ j: JSONValue, _ data: Data, _ fileName: String) throws -> AttackMap {
+        guard let found = j["findings"]?.array, let paths = j["chains"]?.array, let drawn = j["graph"]?["nodes"]?.array, let lines = j["graph"]?["edges"]?.array else {
+            throw LabError("\(fileName) isn't an attack path result. It needs findings, chains and a graph; see docs/attack-paths.md.")
+        }
+        func s(_ v: JSONValue?) -> String { v?.string ?? v?.int.map(String.init) ?? v?.array.map { $0.compactMap(\.string).joined(separator: "\n") } ?? "" }
+        guard !paths.isEmpty else { let why = s(j["no_chains_reason"]); throw LabError("\(fileName) has no attack paths in it." + (why.isEmpty ? "" : " It says: \(why)")) }
+        let app = s(j["app"]?["package"]).isEmpty ? s(j["app"]?["bundle_id"]) : s(j["app"]?["package"]), name = s(j["app"]?["name"])
+        var m = AttackMap(id: mark(data), title: name.isEmpty ? (fileName as NSString).deletingPathExtension : name, app: AppSource.isAppID(app) ? app : "",
+                          version: first(#"^([0-9]+(?:\.\w+)*)"#, s(j["app"]?["version"])) ?? "", nodes: [], edges: [], chains: [], pieces: [])
+        m.files = [File(name: fileName, data: data)]
+
+        let byID = Dictionary(found.map { (s($0["id"]), $0) }, uniquingKeysWith: { a, _ in a })
+        var at: [String: String] = [:], rank: [Int: String] = [:]   // a finding's node, by its id and by its number
+        for n in drawn.prefix(400) {
+            let id = s(n["id"]), look = s(n["kind"]).lowercased(), f = byID[s(n["finding"])]
+            guard !id.isEmpty, !m.nodes.contains(where: { $0.id == id }) else { continue }
+            let kind: Kind = look == "attacker" || look == "entry" ? .entry : look == "objective" || look == "goal" ? .goal : .issue
+            var title = s(n["label"]).isEmpty ? id : s(n["label"])
+            if kind == .issue {
+                if let r = n["rank"]?.int ?? f?["rank"]?.int { title = "#\(r) \(title)"; rank[r] = id }
+                at[s(n["finding"])] = id
+            }
+            m.nodes.append(Node(id: id, title: title, kind: kind, zone: s(n["zone"]), gives: s(f?["gives"])))
+        }
+        let known = Set(m.nodes.map(\.id))
+        for e in lines.prefix(2000) {
+            var x = Edge(from: s(e["from"]), to: s(e["to"]), label: s(e["relationship"])); x.chains = e["chains"]?.array?.compactMap(\.string)
+            if x.from != x.to, known.contains(x.from), known.contains(x.to), !m.edges.contains(where: { $0.id == x.id }) { m.edges.append(x) }
+        }
+        for (i, p) in paths.enumerated() {
+            var c = Chain(id: s(p["id"]).isEmpty ? "C\(i + 1)" : s(p["id"]), title: s(p["short"]).isEmpty ? s(p["objective"]) : s(p["short"]))
+            guard !m.chains.contains(where: { $0.id == c.id }) else { continue }
+            c.rank = p["rank"]?.int ?? i + 1; c.impact = s(p["impact_level"]); c.feasibility = s(p["feasibility"]); c.claim = s(p["status"])
+            c.goal = m.node(s(p["objective_node"]))?.id; c.issues = (p["links"]?.array ?? []).compactMap { $0.string.flatMap { at[$0] } }
+            c.notes = [("Summary", "summary"), ("Prerequisites", "prerequisites"), ("Attack sequence", "sequence"), ("Final impact", "impact"), ("Still to show", "hand_off"), ("Detection and breaking the path", "detection")]
+                .compactMap { t, k in s(p[k]).isEmpty ? nil : Chain.Note(label: t, text: s(p[k])) }
+            if !m.routes(c).isEmpty { m.chains.append(c) }
+        }
+        guard !m.chains.isEmpty else { throw LabError("None of the paths in \(fileName) leads from an attacker to its objective.") }
+
+        for n in m.nodes where n.kind == .issue {
+            guard let f = at.first(where: { $0.value == n.id }).flatMap({ byID[$0.key] }) else { m.pieces.append(m.weakness(n, nil)); continue }
+            let level = ScanImport.severity(f["severity"]) ?? .medium
+            var p = m.weakness(n, .object(["rule": .string(s(f["title"])), "what": .string(s(f["root_cause"])), "loc": .string(s(f["component"])), "evidence": .string(s(f["evidence"]))]))
+            p.finding.severity = level; p.finding.tags["Severity"] = [level.title]; p.claim = s(f["validation_status"])
+            m.pieces.append(p)
+        }
+        var count: [String: Int] = [:]
+        for row in j["validation_plan"]?.array ?? [] {
+            guard let c = m.chain(s(row["chain"])) else { continue }
+            count[c.id, default: 0] += 1
+            let move = s(row["transition"]), sides = move.components(separatedBy: " to ")
+            // "#1 to #6" is what #1 hands on. With several on the left, or an outside position, it's about the one it leads to
+            func named(_ t: String?) -> [String] { Self.all(#"#(\d+)"#, t ?? "", group: 1).compactMap { Int($0).flatMap { rank[$0] } }.filter(c.issues.contains) }
+            let from = named(sides.first), to = named(sides.count > 1 ? sides.last : nil), node = from.count == 1 ? from[0] : to.first ?? from.first ?? ""
+            func words(_ t: String) -> String { rank.sorted { $0.key > $1.key }.reduce(t) { $0.replacingOccurrences(of: "#\($1.key)", with: m.node($1.value)?.name ?? "") } }
+            var p = Piece(id: "\(c.id).\(count[c.id]!)", node: node, chain: c.id, title: words(move).isEmpty ? s(row["condition"]) : words(move), condition: s(row["condition"]), source: s(row["evidence_source"]),
+                          possibleIf: s(row["possible_if"]), holdsIf: s(row["control_holds_if"]), claim: s(row["status"]), finding: Finding(id: "", title: "", detail: "", severity: .info, source: ""))
+            p.placed = node.isEmpty ? nil : true
+            m.pieces.append(p)
         }
         m.settle()
         return m
@@ -272,7 +347,7 @@ extension AttackMap {
             let options = (c?.issues ?? []).filter { about[$0] != nil }
             // Words that few weaknesses share say the most. A file name or a line in the capture counts for more.
             func fit(_ n: String) -> Double { about[n]!.intersection(words).reduce(0) { $0 + ($1.contains { $0.isNumber || $0 == "." } ? 3 : 1) / Double(spread[$1] ?? 1) } }
-            if pieces[i].node.isEmpty || pieces[i].finding.note != Self.chosen {
+            if pieces[i].placed != true, pieces[i].node.isEmpty || pieces[i].finding.note != Self.chosen {
                 pieces[i].node = options.max { (fit($0), -options.firstIndex(of: $0)!) < (fit($1), -options.firstIndex(of: $1)!) } ?? options.first ?? ""
             }
             let owner = pieces.first { $0.id == pieces[i].node }?.finding
@@ -281,7 +356,8 @@ extension AttackMap {
             f.tags = ["Severity": [f.severity.title], "Tool": [Self.source], "Issue type": [p.title]]
             f.context = c?.note("Prerequisites")
             if p.finding.note == Self.chosen { f.check = p.finding.check; f.fact = p.finding.fact; f.note = p.finding.note }
-            else { f.check = PathChecks.handOff([p.title, p.condition, p.possibleIf].joined(separator: ". ")) }
+            // A placed one is titled with the names of the weaknesses beside it. Their words would pick a check that shows those, not this step
+            else { f.check = PathChecks.handOff([p.placed == true ? "" : p.title, p.condition, p.possibleIf].joined(separator: ". ")) }
             f.hosts = [.codeDownload, .codeLoaded, .httpAddress, .notPinned, .weakTLS, .rawSocket, .cleartext].contains(f.check) ? (owner?.hosts ?? []) : []
             f.ruled = f.check == nil ? .later : .matched
             pieces[i].finding = f

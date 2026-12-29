@@ -82,6 +82,12 @@ struct TestSettings: View {
                 if driver?.kind == .claude { ClaudePicker(use: model.draft.kind == .capture ? .capture : .validation); ClaudeNote(use: model.draft.kind == .capture ? .capture : .validation) }
                 if driver != nil, !model.skills.filter(\.forTests).isEmpty { SkillPicker(skill: $model.draft.skill, forPaths: false) }
             }
+            if model.draft.kind == .validation, let d = driver {
+                Section("Extra instructions") {
+                    TextField("Instructions", text: $model.draft.prompt, prompt: Text("Optional"), axis: .vertical).labelsHidden().lineLimit(3...12)
+                    Text("Added to what \(d.name) is told about the findings. It won't sign in, buy or send anything unless you give that exact step.").font(.callout).foregroundStyle(.secondary)
+                }
+            }
             Section("App") {
                 TextField("App ID", text: $model.draft.app, prompt: Text("com.example.app"))
                 if !apps.isEmpty {

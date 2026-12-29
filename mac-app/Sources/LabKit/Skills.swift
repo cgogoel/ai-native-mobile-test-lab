@@ -56,14 +56,13 @@ public struct Skill: Codable, Equatable, Identifiable, Sendable {
         return try await offMain { try folder(d, name: (u.lastPathComponent as NSString).deletingPathExtension) }
     }
     static func folder(_ d: URL, name: String) throws -> Skill {
-        let root = d.resolvingSymlinksInPath().path + "/"
+        // Paths are taken relative to the folder. A Mac's temporary folder has two full names (/var and /private/var), so those can't be compared
         var all: [(path: String, url: URL)] = []
-        let e = FileManager.default.enumerator(at: d.resolvingSymlinksInPath(), includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
-        while let u = e?.nextObject() as? URL {
-            let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        let at0 = d.resolvingSymlinksInPath(), e = FileManager.default.enumerator(atPath: at0.path)
+        while let p = e?.nextObject() as? String {
             // A link could lead anywhere on this Mac, so it isn't followed
-            guard v?.isRegularFile == true, v?.isSymbolicLink != true, u.path.hasPrefix(root), !u.path.contains("/__MACOSX/") else { continue }
-            all.append((String(u.path.dropFirst(root.count)), u))
+            guard e?.fileAttributes?[.type] as? FileAttributeType == .typeRegular, !p.split(separator: "/").contains(where: { $0.hasPrefix(".") || $0 == "__MACOSX" }) else { continue }
+            all.append((p, at0.appendingPathComponent(p)))
             if all.count > 500 { throw LabError("\(name) has too many files to be a skill.") }
         }
         let mains = all.filter { $0.url.lastPathComponent.lowercased() == "skill.md" }.sorted { $0.path.count < $1.path.count }

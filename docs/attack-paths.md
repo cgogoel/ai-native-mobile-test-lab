@@ -6,8 +6,8 @@ leads to the next. The Mac app's Attack Paths page tests both, and shows which p
 
 ## Use it
 
-1. Open **Attack Paths** and import the report (`.md`). Add its triage page (`.html`) if there is one:
-   it tells the tests which hosts and code each weakness is about. **Show an Example** loads an invented one.
+1. Open **Attack Paths** and import a result (`.json`), which holds everything in one file. Or import a report
+   (`.md`), with its triage page (`.html`) if there is one: the page tells the tests which hosts and code each weakness is about. **Show an Example** loads an invented one.
 2. Choose a path, then **Test This Path**. That turns on its testable pieces on the New Test page.
    To see code that arrives as an update, turn on "Clear the app's data first".
 3. Already tested this app? **Use a Past Test** checks the pieces that only need a recording against one the
@@ -103,6 +103,21 @@ The triage page is HTML whose script holds `const F = [ ... ];`, a JSON list of 
 `loc`, `what`, `verdict` and `evidence`.
 
 `mac-app/Sources/LabKit/PathExample.swift` has a complete example.
+
+### As one JSON file
+
+The same things under these names. Others are ignored.
+
+| | |
+|---|---|
+| `app` | `name`, `package` or `bundle_id`, `version` |
+| `findings` | For each: `id`, `rank`, `title`, `component`, `root_cause`, `evidence`, `severity`, `validation_status`, `gives` |
+| `graph.nodes` | `id`, `kind` (`attacker`, `finding` or `objective`), `label`, `zone`, and for a weakness `finding` and `rank` |
+| `graph.edges` | `from`, `to`, `relationship`, and `chains`: the paths this arrow belongs to |
+| `chains` | `id`, `rank`, `short`, `objective_node`, `links` (finding ids), `impact_level`, `feasibility`, `status`, `prerequisites` |
+| `validation_plan` | `chain`, `transition` (`#1 to #4`, by rank), `condition`, `evidence_source`, `possible_if`, `control_holds_if`, `status` |
+
+A finding that no chain uses isn't shown. If one is a way in by itself, give it a chain with that one link.
 
 ## Something to try it on
 
