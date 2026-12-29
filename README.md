@@ -55,8 +55,8 @@ weaknesses built in on purpose, and servers for them.
 
 ## Quick start
 
-Hardware: any small x86_64 or arm64 box (built on a Dell OptiPlex 3060 Micro,
-16 GB), a powered USB hub, test phones.
+You need a small x86_64 or arm64 box, a powered USB hub, and test phones.
+[Hardware](#hardware) lists what this lab was built with.
 
 1. Install **Ubuntu Server** (26.04 LTS or 24.04 LTS) with OpenSSH.
 2. On the box:
@@ -81,6 +81,22 @@ mode, e.g. ALFA AWUS036ACM).
 Rooting a phone (optional) and iPhone taps (WebDriverAgent) aren't in
 `lab-setup`; [docs/phone-setup.md](docs/phone-setup.md) covers both, and has the
 manual version of every phone step.
+
+## Hardware
+
+This is the setup the lab was built and tested on. Other hardware should work if it meets the last column.
+
+| Part | Used here | What matters |
+|---|---|---|
+| Box | Dell OptiPlex 3060 Micro, 16 GB, Ubuntu Server 26.04 LTS | Any small x86_64 or arm64 computer that can stay on |
+| USB hub | VirtualHere USB3 4-port hub | Powered, and able to switch each port: on uhubctl's [compatible list](https://github.com/mvp/uhubctl#compatible-usb-hubs). Without that, phones are parked instead of turned off |
+| Wi-Fi access point | ALFA AWUS036ACM (MT7612U), plugged into the box | A USB adapter with access point mode and a driver in the Linux kernel. Optional: without it, phones are captured over WireGuard |
+| Android, rooted | Google Pixel 4a, Android 13 | Root is needed to watch an app run and to read its files |
+| Android, not rooted | Motorola Razr+ (2023) | USB debugging |
+| iPhone | iPhone SE (2nd generation), iOS 18 | Developer Mode. Taps need WebDriverAgent, which needs a Mac with Xcode |
+| Computer | A Mac with Apple silicon | For the Mac app (macOS 14 or later), building WebDriverAgent, and local models. The box works without one |
+
+Each phone has its own port on the hub, so the box can turn one on without the others.
 
 ## What's in the box
 
