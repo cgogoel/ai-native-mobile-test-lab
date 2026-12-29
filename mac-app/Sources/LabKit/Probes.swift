@@ -56,7 +56,12 @@ public enum Probes {
 
     /// "src/com/x/Pay.java:12" -> "src.com.x.Pay"
     static func classes(_ f: Finding) -> [String] {
-        f.locations.filter { $0.contains("/") }.map { l in
+        f.locations.compactMap { l in
+            // com.x.Shop.pay(SourceFile:3), as some scanners write it
+            if !l.contains("/") {
+                guard let p = l.firstIndex(of: "("), let dot = l[..<p].lastIndex(of: "."), l[..<dot].contains(".") else { return nil }
+                return String(l[..<dot])
+            }
             var p = l.split(separator: ":").first.map(String.init) ?? l
             if let dot = p.lastIndex(of: "."), let slash = p.lastIndex(of: "/"), dot > slash { p = String(p[..<dot]) }
             return p.replacingOccurrences(of: "/", with: ".")

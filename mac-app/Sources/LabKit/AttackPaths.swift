@@ -503,7 +503,7 @@ enum HandOffs {
                 return to.isEmpty ? out(.inconclusive, "The lab served a changed \(s["place"]?.string ?? "file"). An iPhone doesn't show whether the app used it.", ["altered.jsonl"])
                     : out(.partial, "The lab served a changed \(s["place"]?.string ?? "file"), and the app then reported that version to \(to.joined(separator: ", ")). So it was accepted. That it also ran can't be seen on an iPhone.", ["altered.jsonl", "traffic.har"])
             }
-            guard let files = a["loaded_code"]?.array else { return out(.inconclusive, "What the app had loaded couldn't be read. It needs the rooted phone.") }
+            guard let files = a["loaded_code"]?.array else { return out(.inconclusive, "What the app had loaded wasn't read in this run. Choose this check in a test on the rooted phone.") }
             // Served by the lab with other bytes: running that copy shows nothing stopped it
             let served = (a["altered"]?.array ?? []).filter { $0["kind"]?.string == "download" }, log = ["altered.jsonl"]
             if let s = served.first(where: { s in files.contains { $0["md5"]?.string == s["md5"]?.string } && (anyHost || theFile(s["place"]?.string)) }) {
@@ -531,6 +531,19 @@ enum HandOffs {
             let seen = (a["altered"]?.array ?? []), log = ["altered.jsonl"]
             func functions(_ from: String) -> [String] { seen.filter { $0["from"]?.string == from }.flatMap { $0["objects"]?.array ?? [] }.map { o in "\(o["name"]?.string ?? "?") (\((o["functions"]?.array ?? []).compactMap(\.string).prefix(6).joined(separator: ", ")))" }.unique }
             let own = functions("lab page"), changed = functions("changed page")
+            // One page sees the objects of one web view. A finding about another object isn't shown by it
+            if f.source != AttackMap.source, !f.locations.isEmpty, !(own + changed).isEmpty {
+                let objects = seen.filter { ["lab page", "changed page"].contains($0["from"]?.string ?? "") }.flatMap { $0["objects"]?.array ?? [] }.compactMap { $0["name"]?.string }.unique
+                let code = f.code ?? "", named = AttackMap.all(#"addJavascriptInterface\([^;]*?"([^"]+)"\s*\)"#, code, group: 1), classes = Probes.classes(f)
+                let added = (a["trace"]?["events"]?.array ?? []).filter { $0["name"]?.string.map(objects.contains) ?? false }.compactMap { $0["object"]?.string }
+                let mine = !named.isEmpty ? named.contains(where: objects.contains) : added.contains { o in let c = String(o.prefix { $0 != "$" }); return classes.contains { $0 == c || $0.hasSuffix("." + c) } }
+                if !mine {
+                    let list = objects.prefix(5).joined(separator: ", ")
+                    if let n = named.first { return out(.inconclusive, "A page got into one of the app's web views, but that one had \(list), not \(n). The web view this finding is about wasn't reached.", log) }
+                    return code.contains("addJavascriptInterface(") ? out(.inconclusive, "A page got into one of the app's web views and could see \(list). The finding doesn't say which object it means, so it may or may not be one of these.", log)
+                        : out(.inconclusive, "A page got into one of the app's web views and could see \(list). Nothing shows that the flagged code belongs to one of these.", log)
+                }
+            }
             if !own.isEmpty { return out(.validated, "A page from outside the app opened inside it and could see these app functions: \(own.prefix(5).joined(separator: "; ")). None was called.", log) }
             if seen.contains(where: { $0["from"]?.string == "lab page" }) {
                 return seen.contains { $0["in_app"]?.bool == true } ? out(.notReproduced, "A page from outside opened inside the app, and its script ran, but it saw none of the app's functions.", log)

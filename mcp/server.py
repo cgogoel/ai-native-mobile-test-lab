@@ -314,6 +314,11 @@ def download(e: dict[str, Any], u: Any) -> dict[str, Any] | None:
     code = bool(_CODE_EXT.search(u.path) or _CODE_TYPE.search(kind)) and size > 1000
     if r.get("status") not in (200, 206) or not (code or size > 5_000_000):
         return None
+    if code and u.path.lower().endswith(".zip"):   # an archive of pictures isn't code
+        b = handoffs.body(e)
+        code = handoffs.code_in(b) is not None if zipfile.is_zipfile(io.BytesIO(b)) else code
+        if not code and size <= 5_000_000:
+            return None
     return {"time": str(e.get("startedDateTime", ""))[11:19], "host": u.hostname, "file": u.path.rsplit("/", 1)[-1][:100],
             "bytes": size, "type": kind[:60], "code": code, "plain_http": u.scheme == "http"}
 
@@ -534,6 +539,10 @@ def analyse(d: Path, top: int = 40) -> dict[str, Any]:
     if (d / "trace.log").exists():
         res["trace"] = trace_events(d)
         res["trace"]["guarded"] = (d / "guard.json").exists()
+        if not res["trace"]["main_watched"]:
+            res["notes"] = [*res["notes"], "The app restarted itself and its main part wasn't watched after that. What the trace doesn't show may still have happened."]
+        elif res["trace"]["restarts"]:
+            res["notes"] = [*res["notes"], "The app restarted itself. The trace joined the new process a few seconds in, so it doesn't show what happened first."]
     try:
         x = json.loads((d / "entries.json").read_text())
         res["planted_entries"] = {"kinds": sorted(x["values"]), "removed": x.get("removed", False), "left": x.get("left", [])}
@@ -1495,6 +1504,9 @@ def start_trace(phone_name: str, app_id: str, guard: bool = False, native: bool 
         try:
             bad = wait_ready(folder, start, 30)
             time.sleep(4)
+            if not rejoin_main(p, app_id, folder, native):
+                if guard:
+                    raise LabError(f"{app_id} restarted itself and couldn't be watched again, so nothing dangerous should be tried")
             if not adb(p, "shell", "pidof", app_id, check=False).strip():
                 raise LabError(f"{app_id} closed while being watched. It may look for tools like this one")
             if guard and bad:
@@ -1547,17 +1559,60 @@ def wait_ready(folder: Path, start: int, seconds: float, log_name: str = "trace.
     raise LabError("the trace didn't start: " + (folder / log_name).read_text(errors="replace")[start:].strip()[-300:])
 
 
+def note_process(folder: Path, name: str, pid: str, watched: bool) -> None:
+    with (folder / "trace.log").open("a") as h:
+        h.write("\nLABPROC " + json.dumps({"name": name, "pid": int(pid), "watched": watched, "time": datetime.now().strftime("%H:%M:%S")}) + "\n")
+
+
+def processes(p: dict[str, Any], app_id: str) -> list[tuple[str, str]]:
+    rows = (ln.split() for ln in adb(p, "shell", "ps", "-A", "-o", "PID,NAME", timeout=20, check=False).splitlines())
+    return [(f[0], f[1]) for f in rows if len(f) == 2 and f[0].isdigit() and (f[1] == app_id or f[1].startswith(app_id + ":"))]
+
+
+def watched_pids(folder: Path) -> list[str]:
+    """Processes the script has been in, oldest first."""
+    return [str(x["pid"]) for x in log_since(folder / "trace.log", 0) if x.get("ready") and x.get("pid")]
+
+
+def rejoin_main(p: dict[str, Any], app_id: str, folder: Path, native: bool) -> bool:
+    """Some apps restart themselves right after they start. The new process isn't watched until the script joins it."""
+    seen = watched_pids(folder)
+    now = [pid for pid, name in processes(p, app_id) if name == app_id]
+    if not seen or not now or any(x in seen for x in now):
+        return True   # nothing to join, or it's being watched
+    trace_with(p, folder, ["-p", now[0]], native=native)
+    end = time.monotonic() + 25
+    while time.monotonic() < end and now[0] not in watched_pids(folder):
+        time.sleep(1)
+    ok = now[0] in watched_pids(folder)
+    if ok:
+        time.sleep(3)
+        ok = any(pid == now[0] for pid, _ in processes(p, app_id))   # still there with the script in it
+    note_process(folder, app_id, now[0], ok)
+    return ok
+
+
 def watch_others(p: dict[str, Any], app_id: str, folder: Path, native: bool) -> None:
-    """Apps can run parts of themselves in processes of their own. Those are joined as they appear."""
+    """Apps can run parts of themselves in processes of their own, and can restart. Those are joined as they appear."""
     mine = (folder / "trace.pid").read_text() if (folder / "trace.pid").exists() else ""
     done: set[str] = set()
+    failed = 0
     while mine and (folder / "trace.pid").exists() and (folder / "trace.pid").read_text().startswith(mine) and len(done) < 12:
         try:
-            for ln in adb(p, "shell", "ps", "-A", "-o", "PID,NAME", timeout=20, check=False).splitlines():
-                f = ln.split()
-                if len(f) == 2 and f[0].isdigit() and f[1].startswith(app_id + ":") and f[0] not in done:
-                    done.add(f[0])
-                    trace_with(p, folder, ["-p", f[0]], native=native)
+            for pid, name in processes(p, app_id):
+                if name != app_id and pid not in done:
+                    done.add(pid)
+                    trace_with(p, folder, ["-p", pid], native=native)
+                elif name == app_id and pid not in done and pid not in watched_pids(folder):
+                    done.add(pid)
+                    if failed >= 2:   # it seems to close because it's watched, so it's left alone
+                        note_process(folder, app_id, pid, False)
+                    elif not rejoin_main(p, app_id, folder, native):
+                        failed += 1
+                    else:
+                        continue
+                    if (folder / "guard.json").exists():   # it could do what the lab promised to stop
+                        adb(p, "shell", "am", "force-stop", app_id, check=False)
         except (LabError, OSError, subprocess.TimeoutExpired):
             pass
         time.sleep(3)
@@ -1627,8 +1682,17 @@ def stop_trace(folder: Path | None) -> None:
 def trace_events(d: Path) -> dict[str, Any]:
     events: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
+    main_watched, restarts, ready = True, 0, 0
     with (d / "trace.log").open(errors="replace") as h:
         for line in h:
+            if line.startswith("Process terminated") and ready == 1:   # only the main process had been joined by then
+                main_watched = False
+            elif line.startswith("LABPROC "):
+                try:
+                    main_watched, restarts = bool(json.loads(line[8:]).get("watched")), restarts + 1
+                except (ValueError, AttributeError):
+                    pass
+                continue
             _, sep, rest = line.partition("LABTRACE ")
             try:
                 x = json.loads(rest) if sep else {}
@@ -1638,8 +1702,11 @@ def trace_events(d: Path) -> dict[str, Any]:
                 events.setdefault(json.dumps(x, sort_keys=True), x)
             elif x.get("missing"):
                 missing.append(x["missing"])
+            elif x.get("ready"):
+                ready += 1
     # Ones a marker reached matter most, if there are too many to send
-    return {"events": sorted(events.values(), key=lambda x: not x.get("marker"))[:1500], "not_watched": missing[:40]}
+    return {"events": sorted(events.values(), key=lambda x: not x.get("marker"))[:1500], "not_watched": sorted(set(missing))[:40],
+            "main_watched": main_watched, "restarts": restarts}
 
 
 # ---------------------------------------------------------------- changed replies and crafted input
@@ -1752,7 +1819,8 @@ def alter_replies(phone_name: str, app_id: str, changes: list[Change], from_run:
 def test_page(phone_name: str, app_id: str) -> str:
     """The address of a harmless page the box itself answers for. Get the app to open it, for example as a value in
     probe_app's extras or uri, or in alter_replies. If it opens inside the app, it lists which of the app's own functions
-    a page can see, without calling any. Works only during this capture; analyse_run shows the result under altered."""
+    a page can see, without calling any. Works only during this capture; to see the result, call analyse_run with part altered. The app may
+    also show a warning about the page: look at the screen, and say so."""
     phone(phone_name)
     folder = active_run(phone_name)
     if not folder:
@@ -2787,11 +2855,13 @@ def list_runs(limit: int = 15) -> list[dict[str, Any]]:
 
 
 @mcp.tool()
-def analyse_run(run: str) -> dict[str, Any]:
+def analyse_run(run: str, part: Literal["all", "altered", "hosts", "trace"] = "all") -> dict[str, Any]:
     """Analyse a run: hosts contacted with the pages that referred them, background hosts, plain-HTTP
     requests, TLS failures split into client-side (possible pinning) and server-side (not about the
-    phone), DNS lookups, and the steps that ran. Read the 'notes' field before drawing conclusions."""
-    return analyse(run_dir(run))
+    phone), DNS lookups, and the steps that ran. Read the 'notes' field before drawing conclusions. All of it is long, so ask
+    for one part if that's enough: altered (changed replies, and what a test page or document could see), hosts or trace."""
+    res = analyse(run_dir(run))
+    return res if part == "all" else {k: res[k] for k in ("run", "notes", part) if k in res}
 
 
 @mcp.tool()

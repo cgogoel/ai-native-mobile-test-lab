@@ -304,6 +304,20 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(d.log.filter { $0 == "tool:start_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:stop_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:start_trace" }.count, 1)
         XCTAssertEqual(r.outcomes.first { $0.id == "a" }?.verdict, .partial); XCTAssertTrue(m.store.fileList(r).contains { $0.lastPathComponent == "untrusted.json" })
     }
+    func testPageObjectsAndRestarts() {
+        func f(_ c: Check, _ loc: String, _ code: String = "", watch: String? = nil) -> Finding { var x = Finding(id: "x", title: "t", detail: "", severity: .low, source: "s", hosts: [], check: c); x.locations = [loc]; x.code = code; x.watch = watch; return x }
+        func j(_ x: Finding, _ a: String) -> Outcome { Judge.judge(x, analysis: JSONValue.parse(a)!, android: true, box: BoxFeatures(handoffs: true, alter: true, trace: true)) }
+        let a = #"{"altered":[{"kind":"page_opened","in_app":true},{"kind":"report","from":"lab page","ran":true,"objects":[{"name":"shop","functions":["pay"]}]}],"trace":{"main_watched":true,"events":[{"kind":"web","flags":["bridge"],"name":"shop","object":"com.x.Shop$1","at":["com.x.Main.a"]}]}}"#
+        XCTAssertEqual(j(f(.bridge, "src/com/x/Main.java:4", #"w.addJavascriptInterface(this, "shop");"#), a).verdict, .validated)
+        XCTAssertEqual(j(f(.bridge, "src/com/x/Main.java:4", #"w.addJavascriptInterface(this, "news");"#), a).verdict, .inconclusive)
+        XCTAssertEqual(j(f(.bridge, "src/com/x/Main.java:4", "w.addJavascriptInterface(this, str);"), a).verdict, .inconclusive)
+        XCTAssertEqual(j(f(.bridge, "src/com/x/Shop.java:9", "@JavascriptInterface"), a).verdict, .validated)
+        XCTAssertEqual(j(f(.bridge, "src/com/x/News.java:9", "@JavascriptInterface"), a).verdict, .inconclusive)
+        func t(_ watched: Bool) -> String { #"{"trace":{"main_watched":\#(watched),"events":[{"kind":"hash","flags":["weak"],"algorithm":"SHA1","at":["com.x.e.d"]}]}}"# }
+        XCTAssertEqual(j(f(.trace, "com.x.e.d(SourceFile:5)", watch: "hash:weak"), t(false)).verdict, .validated)
+        let gone = j(f(.trace, "com.x.m.e(SourceFile:3)", watch: "hash:weak"), t(false)); XCTAssertEqual(gone.verdict, .inconclusive); XCTAssertTrue(gone.reason.contains("restarted"))
+        XCTAssertFalse(j(f(.trace, "com.x.m.e(SourceFile:3)", watch: "hash:weak"), t(true)).reason.contains("restarted"))
+    }
     func testCraftedInput() {
         func j(_ c: Check, _ altered: String, more: String = "", detail: String = "", hosts: [String] = []) -> Verdict {
             Judge.judge(Finding(id: "x", title: "t", detail: detail, severity: .low, source: "s", hosts: hosts, check: c), analysis: JSONValue.parse(#"{"altered":["# + altered + "]" + more + "}")!, android: true, box: BoxFeatures(handoffs: true, alter: true)).verdict

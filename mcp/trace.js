@@ -29,11 +29,12 @@ function main() {
     if (calls[kind] > 3000 && !marker) return;
     const at = callers();
     if (!at.length) return;            // Android's own doing
-    const id = [kind, flags.join(','), at[0], marker].join('|');
+    const id = [kind, flags.join(','), at[0], marker, (extra || {}).name || ''].join('|');
     if (seen[id]) return;
     seen[id] = true;
     out(Object.assign({ kind: kind, flags: flags, at: at, marker: marker }, extra || {}));
   }
+  function classOf(o) { try { return String(o.getClass().getName()); } catch (e) { return ''; } }
   // Every overload of a method. `look` gets the arguments and the object; it can't change either.
   function watch(cls, method, look, after) {
     try {
@@ -173,7 +174,7 @@ function main() {
 
   // ---- web pages
   const S = 'android.webkit.WebSettings';
-  watch('android.webkit.WebView', 'addJavascriptInterface', a => note('web', ['bridge'], [], { name: text(a[1]).slice(0, 60) }));
+  watch('android.webkit.WebView', 'addJavascriptInterface', a => note('web', ['bridge'], [], { name: text(a[1]).slice(0, 60), object: classOf(a[0]) }));
   watch('android.webkit.WebView', 'setWebContentsDebuggingEnabled', a => { if (a[0]) note('web', ['debug'], []); });
   ['loadUrl', 'loadData', 'loadDataWithBaseURL', 'evaluateJavascript'].forEach(m => watch('android.webkit.WebView', m, a => note('page', [], [a[0], a[1]])));
   ['postWebMessage', 'createWebMessageChannel'].forEach(m => watch('android.webkit.WebView', m, () => note('web', ['message'], [])));
@@ -312,7 +313,7 @@ function main() {
   watch('android.view.View', 'setFilterTouchesWhenObscured', a => { if (!a[0]) note('view', ['touch_covered'], []); });
   watch('androidx.core.content.FileProvider', 'getUriForFile', a => note('provider', [], [a[2]]));
   ['enableDefaultTyping', 'activateDefaultTyping', 'activateDefaultTypingAsProperty'].forEach(m => watch('com.fasterxml.jackson.databind.ObjectMapper', m, () => note('deserialize', ['any_type'], [])));
-  out({ ready: true, unguarded: unguarded });
+  out({ ready: true, unguarded: unguarded, pid: Process.id });
 }
 
 if (typeof Java === 'undefined' || !Java.available) out({ error: 'Java is not available in this process' });

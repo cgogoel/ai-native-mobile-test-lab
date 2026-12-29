@@ -50,6 +50,14 @@ enum Watched {
     private static func bare(_ c: String) -> String { String(c.prefix { $0 != "$" }) }
 
     static func judge(_ f: Finding, _ a: JSONValue, android: Bool) -> Outcome {
+        var o = decide(f, a, android: android)
+        // Not seeing something means little if nobody was looking
+        if o.verdict == .inconclusive, a["trace"]?["main_watched"]?.bool == false, f.watch != "ldap:anonymous" {
+            o.reason = "The app restarted itself, and its main part wasn't watched after that. So this run says nothing about the flagged code."
+        }
+        return o
+    }
+    private static func decide(_ f: Finding, _ a: JSONValue, android: Bool) -> Outcome {
         func out(_ v: Verdict, _ why: String, _ files: [String] = ["trace.log"]) -> Outcome { Outcome(finding: f, verdict: v, reason: why, evidence: files) }
         guard android else { return out(.notTested, "Watching an app run needs the rooted Android phone.", []) }
         if f.watch == "ldap:anonymous" {   // seen in the traffic, not in the app
