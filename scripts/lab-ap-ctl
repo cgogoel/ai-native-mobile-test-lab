@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# lab-ap-ctl - root helper for access-point captures. capturectl calls it via
+# sudo (the lab user may run only start/stop/repair/status). Everything it's given is
+# checked: phone IPs must be on the AP subnet, ports in 8100-8299, and capture
+# files must be device.pcap inside the lab user's captures folder.
+#
+#   lab-ap-ctl start <phone-ip> <mitm-port> <path/to/device.pcap>
+#       redirect the phone's web traffic (TCP 80/443) to mitmproxy on <port>,
+#       block its QUIC (UDP 443) so apps fall back to TCP, and record all of
+#       its packets on the AP interface into <file> (owned by the lab user),
+#       leaving out WebDriverAgent control traffic (port 8100)
+#   lab-ap-ctl stop <phone-ip>
+#   lab-ap-ctl repair <phone-ip>
+#       reload the Wi-Fi adapter's driver, but only if it's stuck: the phone keeps
+#       authenticating and never gets associated. Not while anything is being captured.
+#       Exits 3 if the access point looks fine
+#   lab-ap-ctl status
+
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "lab-ap-ctl: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "must run as root (via sudo)"
+[[ -f /etc/lab/ap.env ]] || die "no /etc/lab/ap.env - run setup-wifi-ap.sh"
+# shellcheck disable=SC1091
+. /etc/lab/ap.env
+LAB_USER=${LAB_USER:-claude}
+RUN=/run/lab-ap
+mkdir -p "$RUN"
+
+check_ip() {
+  local ip=$1 oct
+  [[ $ip =~ ^${AP_SUBNET//./\\.}\.([0-9]{1,3})$ ]] || die "$ip is not on the AP subnet $AP_SUBNET.0/24"
+  oct=${BASH_REMATCH[1]}
+  ((oct >= 2 && oct <= 254)) || die "bad address $ip"
+}
+check_port() {
+  if [[ ! $1 =~ ^[0-9]+$ ]] || (($1 < 8100 || $1 > 8299)); then die "port must be 8100-8299"; fi
+}
+check_file() {
+  local f=$1 dir root
+  [[ $(basename "$f") == device.pcap ]] || die "capture file must be named device.pcap"
+  dir=$(realpath -e "$(dirname "$f")" 2>/dev/null) || die "no such folder: $(dirname "$f")"
+  root=$(realpath -e "/home/$LAB_USER/lab/captures")
+  [[ $dir == "$root"/* ]] || die "capture file must be under $root"
+  [[ $(stat -c %U "$dir") == "$LAB_USER" ]] || die "$dir isn't owned by $LAB_USER"
+}
+
+delete_rules() {  # delete_rules <tag>
+  local chain h
+  for chain in capture capture_filter; do
+    while read -r h; do
+      [[ -n $h ]] && nft delete rule inet lab_ap "$chain" handle "$h"
+    done < <(nft -a list chain inet lab_ap "$chain" 2>/dev/null | awk -v t="\"$1\"" '$0 ~ t { print $NF }')
+  done
+}
+
+cmd_start() {
+  local ip=$1 port=$2 file=$3 tag
+  check_ip "$ip"; check_port "$port"; check_file "$file"
+  tag="lab-$ip"
+  [[ -f $RUN/$ip.pid ]] && kill -0 "$(cat "$RUN/$ip.pid")" 2>/dev/null && die "$ip is already being captured"
+  delete_rules "$tag"
+  nft add rule inet lab_ap capture ip saddr "$ip" tcp dport '{ 80, 443 }' redirect to ":$port" comment "\"$tag\""
+  nft add rule inet lab_ap capture_filter ip saddr "$ip" udp dport 443 reject comment "\"$tag\""
+  # tcpdump opens the file after dropping to the lab user, so it owns the file.
+  setsid -f bash -c 'echo $$ > "$0"; exec tcpdump -i "$1" -U -s 0 -w "$2" -Z "$3" host "$4" and not port 8100' \
+    "$RUN/$ip.pid" "$AP_IFACE" "$file" "$LAB_USER" "$ip" >"$RUN/$ip.log" 2>&1
+  local _
+  for _ in $(seq 1 30); do [[ -s $RUN/$ip.pid ]] && break; sleep 0.1; done
+  sleep 1
+  kill -0 "$(cat "$RUN/$ip.pid" 2>/dev/null)" 2>/dev/null || { delete_rules "$tag"; cat "$RUN/$ip.log" >&2; die "tcpdump didn't start"; }
+  echo "capturing $ip on $AP_IFACE (web traffic -> :$port)"
+}
+
+cmd_stop() {
+  local ip=$1 pid _
+  check_ip "$ip"
+  delete_rules "lab-$ip"
+  if [[ -f $RUN/$ip.pid ]]; then
+    pid=$(cat "$RUN/$ip.pid")
+    kill -INT "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+    kill -KILL "$pid" 2>/dev/null || true
+    rm -f "$RUN/$ip.pid"
+  fi
+  echo "stopped $ip"
+}
+
+# Some USB adapters (seen with mt76x2u) stop finishing connections until the driver is reloaded.
+# Restarting hostapd isn't enough.
+stuck() {  # stuck <ip>: 0 if so. Prints what it saw if not
+  local pid mac last
+  pid=$(systemctl show -P MainPID "hostapd@$AP_IFACE" 2>/dev/null || true)
+  [[ ${pid:-0} != 0 ]] || return 0
+  mac=$(awk -F'[=,]' -v ip="$1" '/^dhcp-host=/ && $4 == ip { print $2; exit }' /etc/lab/ap-hosts.conf 2>/dev/null || true)
+  last=$(journalctl -q "_PID=$pid" --since "-5 min" --no-pager -o cat 2>/dev/null | grep -iF "STA $mac" |
+    grep -oE 'IEEE 802.11: (authenticated|associated)|key handshake completed' | tail -1 || true)
+  case $last in
+    *authenticated) return 0 ;;
+    *associated) echo "the phone reaches the access point but the password handshake fails: check the lab Wi-Fi's passphrase on the phone" ;;
+    *completed) echo "the phone has joined the access point: it may still be getting an address" ;;
+    *) echo "the phone hasn't tried to join the lab Wi-Fi in the last 5 minutes: check that the network is saved on it, and in range" ;;
+  esac
+  return 1
+}
+driver_of() { basename "$(readlink -f "/sys/class/net/$1/device/driver/module" 2>/dev/null)" 2>/dev/null || true; }
+
+cmd_repair() {
+  local ip=$1 f n drv why _
+  check_ip "$ip"
+  exec 9>"$RUN/repair.lock"
+  flock -n 9 || die "a repair is already running"
+  shopt -s nullglob
+  for f in "$RUN"/*.pid; do
+    kill -0 "$(cat "$f")" 2>/dev/null && die "$(basename "$f" .pid) is being captured, so the access point can't be restarted now"
+  done
+  why=$(stuck "$ip") || { echo "$why"; exit 3; }
+  [[ -e /sys/class/net/$AP_IFACE ]] || die "the Wi-Fi adapter isn't there: unplug it for 10 seconds and plug it back in"
+  drv=$(driver_of "$AP_IFACE")
+  [[ $drv =~ ^[a-z0-9_]+$ ]] || die "can't tell which driver the Wi-Fi adapter uses"
+  for f in /sys/class/net/*; do
+    n=$(basename "$f")
+    [[ $n == "$AP_IFACE" || $(driver_of "$n") != "$drv" ]] || die "$n uses the same driver ($drv), so it isn't reloaded"
+  done
+  systemctl stop "hostapd@$AP_IFACE" || true
+  timeout 30 modprobe -r "$drv" || { systemctl start "hostapd@$AP_IFACE" || true; die "couldn't unload $drv: unplug the adapter for 10 seconds and plug it back in"; }
+  sleep 3
+  modprobe "$drv"
+  for _ in $(seq 1 40); do [[ -e /sys/class/net/$AP_IFACE ]] && break; sleep 0.5; done
+  [[ -e /sys/class/net/$AP_IFACE ]] || die "the Wi-Fi adapter didn't come back: unplug it for 10 seconds and plug it back in"
+  sleep 3
+  systemctl restart "hostapd@$AP_IFACE" dnsmasq
+  sleep 3
+  systemctl is-active --quiet "hostapd@$AP_IFACE" || die "the access point didn't start again: see journalctl -u hostapd@$AP_IFACE"
+  echo "reloaded $drv"
+}
+
+cmd_status() {
+  local f ip
+  shopt -s nullglob
+  for f in "$RUN"/*.pid; do
+    ip=$(basename "$f" .pid)
+    if kill -0 "$(cat "$f")" 2>/dev/null; then echo "$ip capturing"; else echo "$ip stale"; fi
+  done
+  echo "redirect rules: $(nft list chain inet lab_ap capture 2>/dev/null | grep -c redirect || true)"
+}
+
+case ${1:-} in
+  start)  [[ $# -eq 4 ]] || die "usage: lab-ap-ctl start <ip> <port> <file>"; cmd_start "$2" "$3" "$4" ;;
+  stop)   [[ $# -eq 2 ]] || die "usage: lab-ap-ctl stop <ip>"; cmd_stop "$2" ;;
+  repair) [[ $# -eq 2 ]] || die "usage: lab-ap-ctl repair <ip>"; cmd_repair "$2" ;;
+  status) cmd_status ;;
+  *) die "usage: lab-ap-ctl start|stop|repair|status" ;;
+esac

@@ -1,0 +1,20 @@
+{
+  "enableAllProjectMcpServers": true,
+  "permissions": {
+    "allow": [
+      "mcp__lab",
+      "Bash(phonectl:*)", "Bash(capturectl:*)",
+      "Bash(adb:*)", "Bash(frida:*)", "Bash(frida-ps:*)", "Bash(frida-trace:*)", "Bash(objection:*)",
+      "Bash(pymobiledevice3:*)", "Bash(ideviceinfo:*)", "Bash(ideviceinstaller:*)",
+      "Bash(mitmdump:*)", "Bash(tshark:*)", "Bash(jq:*)", "Bash(python3:*)",
+      "Bash(timeout:*)", "Bash(sleep:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
+      "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)", "Bash(awk:*)",
+      "Bash(sort:*)", "Bash(uniq:*)", "Bash(cut:*)", "Bash(tr:*)", "Bash(date:*)",
+      "Bash(echo:*)", "Bash(file:*)",
+      "Read(~/lab/**)", "Edit(~/lab/**)"
+    ],
+    "deny": [
+      "Bash(fastboot:*)", "Bash(sudo:*)", "Bash(phonectl setup-autoboot:*)"
+    ]
+  }
+}

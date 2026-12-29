@@ -1,0 +1,226 @@
+# Mac app
+
+Test Lab is a Mac app for setting up a box, running tests on its phones, and checking
+whether a scanner's findings about your app are real.
+
+**Early version.** The logic is covered by tests against a simulated box and the real
+`lab-setup`. Tests with real phones are just starting.
+
+## Build it
+
+macOS 14 or later, with Xcode installed.
+
+```bash
+cd mac-app
+./make-app.sh --open
+```
+
+To look around without a box, choose **Try with a Simulated Box**. When macOS asks,
+allow access to your local network, or the app can't reach the box.
+
+## Set up a box
+
+On **Status**, enter the box's address and your user name on it. The app works out
+where it is:
+
+- **No key yet:** it offers to set up this Mac's SSH key in Terminal.
+- **Only Ubuntu:** it runs the installer in Terminal.
+- **Installed:** Check Setup lists what's done and what's left, and each step runs in
+  the app. Nothing already done is repeated.
+
+Your password on the box is kept in memory, or in the keychain if you choose to save it.
+The app uses your account for setup and the lab account, which has no sudo, for tests.
+
+## Keep the box up to date
+
+The box card on the Status page says whether the box has the latest version from GitHub. It checks when you
+connect, and then once an hour. Press Update to install the new version: you see what's new first, and the
+installer's output while it runs. When it's done, the app reconnects by itself, so tests use the new software.
+
+- You can't update while a test is running or a phone is capturing.
+- Phones, captures, sign-ins and settings are kept. Changes you made to the repo's copy on the box are set
+  aside in git, not lost, and an agent instruction file you've edited is left alone.
+- Closing the app doesn't stop an update that has started.
+- This updates the box only. To update the app, pull the repo on your Mac and build it again.
+
+On the box itself, `lab-setup --version` shows the same check and `lab-setup --do update` the same update.
+
+## Run a test
+
+Before each test the app checks the phone settings that interrupt one: screen timeout,
+screen lock, battery saver, airplane mode, Wi-Fi and mobile data. On Android it fixes what
+it can and says what it changed. **Phone Settings** in a phone's Actions menu shows the
+current values, and the steps for anything you have to change by hand. That's everything
+on an iPhone, including Auto-Lock, which the box can't read.
+
+**Traffic capture** records what an app sends while you, or a model, use the phone.
+
+**Finding validation** starts from a scanner's report. SARIF and MobSF's JSON are read
+exactly. For another tool's JSON or CSV, the app looks for a list of issues and works out
+which columns hold the title, severity and so on, so check the result.
+
+1. Import the report, or drop it on the page. Before anything is added you can filter it by
+   the fields it has, such as severity, category, exploitable, confidence, CVSS, CWE, country
+   and the compliance standards it lists. Only what the filters leave and you've ticked is
+   added. To bring in more later, import the same file again.
+2. The app matches issue types to checks by CWE and wording. A model can sort the rest,
+   but only into the checks below. It gets one entry per issue type, not one per finding.
+   For exact matching by your scanner's own rule IDs, load a [rule list](rule-lists.md).
+   Its output shows in a separate window with a Stop button. Stopping keeps what's done.
+3. The same filters work on the findings you added. Turn everything they show on or off at
+   once.
+4. The app is used under capture, and each finding gets an outcome with its evidence:
+   validated, partial, not reproduced, inconclusive, or not tested. **Partial** means part of
+   it was shown but not the flaw itself: another app can open the screen a path finding is in,
+   or the app uses plain HTTP with that host but not that address.
+
+Checks that need an open screen run twice when the first try shows nothing: once at the start,
+and again after the app has been used, because many apps do little until their welcome screens
+are done.
+
+The app decides outcomes from the capture, not from what the model says. Finding nothing
+is "inconclusive" when the traffic in question never happened.
+
+Tests carry on in the background on **Running Tests**, one per phone at a time.
+
+In **Results**, **Run Again** repeats a test with the same phone, prompt, findings and options.
+**Uninstall the app afterwards** removes the app and its data once the files are saved. On Android
+the box first keeps a copy of the app in `~/lab/apps` (not its data) and puts it back when it's
+needed. An iPhone app has to be installed again by hand. The box also copies an Android app there
+to read its settings, and keeps the last ten .ipa files you installed.
+
+Runs are kept in `~/Library/Application Support/TestLab/Runs`, one folder each, with the
+capture files, scanner reports, summary and the full session.
+
+## Limits it keeps
+
+- **It only observes.** Each check is a fixed procedure that shows whether a weakness is
+  there. Nothing captured (keys, tokens, passwords) is ever used against a server.
+- **A model can't write or run exploit code.** It gets the lab's phone tools and nothing
+  else: no shell, files or web access, and it can't start or stop a capture. It can repeat
+  a check with other parameters. A weakness that no check covers is reported as not
+  tested, for a person to look at.
+- **Cleanup doesn't depend on the model.** The app starts and stops the capture itself.
+
+The rule against using what's captured is an instruction to the model plus the lack of
+any tool made for it. A model that can use a phone can still type into it, so use test
+accounts, and watch the run.
+
+## Checks
+
+| Check | Works now | What the box still needs |
+|---|---|---|
+| Unencrypted traffic | Yes | |
+| Missing certificate pinning | Yes, but on Android it can't show that pinning works: apps there ignore added certificates by default, which looks the same, so that comes out inconclusive | The lab certificate in the rooted phone's system store |
+| Accepts an invalid certificate | Before the real test, starts the app for 40 seconds with a certificate no phone trusts, and lists what still connects | Code that only runs later in the app |
+| Exposed component (IPC) | Android. Receivers are only listed, because sending to one can change the app's data: ask for it in the prompt | |
+| Deep link handling | Android. Shows that another app can open the link, with a screenshot for a person to judge | |
+| Sensitive data in storage | Rooted Android. Says which databases and settings files are plain, and which hold the phone's identifiers or the lab's text | |
+| Sensitive data in logs | Android. Looks for the phone's identifiers and the lab's text in what the app logged | |
+| App settings | Read from the installed app's own files: plain HTTP allowed, added certificates trusted, old OS versions, permissions, links, file sharing folders, touches while covered, private keys, manifest entries. On an iPhone, its Info.plist and entitlements | iPhone build flags and file searches need the .ipa, so install the app with Test Lab |
+| Intent redirect | Android. The probe hands the app's exposed screen an intent that points back at the probe | |
+| Hard-coded secret | Finds the value in the installed app's files. It never tries the value, so this is at most "partial" | On an iPhone, the .ipa |
+| Weak cryptography in use | Rooted Android, by watching the app run | |
+| Private data leaving the app | Android. Looks for the phone's own identifiers, location and account name in the traffic, plain or hashed | Data an app encrypts itself |
+| Server contacted | Compares the address in the finding with the ones the phone connected to | Which app it was |
+| Keychain and file protection | iPhone, from the .ipa: which settings the app can use | Which items use them: that needs a jailbroken iPhone |
+| Seen while the app runs | Rooted Android. Watches cryptography, web pages, intents, files, databases, commands and code loading, and matches them to the flagged code. A LABTEST marker that gets there shows that outside data does | Native code, other than how it asks for memory |
+| Debuggable build, backup allowed | Android | |
+| Readable raw connection | Finds connections that aren't HTTP, and says whether what's sent on them can be read | |
+| Addresses from plain HTTP | Finds addresses that arrived unencrypted and that the phone then used, and says when an ordinary lookup gave the same one | |
+| Code named by a server's reply | Finds downloaded code, the earlier reply that gave its address, and whether that reply also gave the hash meant to protect it | |
+| Runs downloaded code | Rooted Android. Reads which files the app runs as code, restarts it, reads again, and matches them to the downloads | |
+| Page script reaching app functions | With "Change replies and craft input" on: a test page lists the functions it can see | A Frida script that records which pages get them |
+| Script in an opened document | Android, with "Change replies and craft input" on: the probe hands over a harmless document: a web page, SVG, text, spreadsheet, Word or PDF file | Scripts a PDF viewer would run itself |
+
+The Android checks marked above, and screen recording, need the lab software from
+December 22, 2026 or later, and App settings, Intent redirect and Hard-coded secret from December 28. Run `bootstrap.sh` on the box again to get it. The app checks what the
+box supports and says so if something's missing.
+
+## What watching the app means
+
+`mcp/trace.js` is one fixed script, run with Frida. It lets ordinary calls go on unchanged and writes down the kind of
+call, what's weak about it and which class made it, never values or keys. An app that closes when it notices Frida
+is started normally instead, and those findings stay open.
+
+For findings about native memory, `mcp/native.js` is added. It only touches the app's own libraries.
+
+The phone's identifiers are read from the phone, compared in memory, and not saved. `private.json` says what kind of
+data was found where.
+
+### Calls that are stopped
+
+Some findings say an app could reset the phone, send a text, call, install or remove apps, or change settings. Those
+are tested by stopping the call: the script notes that the app went for it, and with what, and returns before Android
+does anything. The app sees it fail. If a value the lab planted is in the call, outside data decides what it does.
+
+There are two locks. The script stops the calls in the app, and joins the app's other processes as they appear. Android itself is also set to refuse the
+app texts, calls, installs, removals and changes to settings, Wi-Fi, contacts and the call log, in all of its
+processes and without Frida. The app's own switches are put back when the capture stops.
+
+If a call that matters can't be stopped, or the app is a device administrator, the box refuses to start that way, and
+the model is told not to try anything dangerous.
+
+Before the first such test on a phone, the box checks that stopping works there. The lab's own probe app makes eight of
+these calls: a text, a call, a removal, a restart, a setting, a system property, Wi-Fi and the message store. It holds
+no permission for any of them, so they'd fail anyway. If one isn't seen being stopped, no dangerous test starts. The
+check is repeated when the phone's Android version, Frida or the script changes.
+
+What this doesn't cover: native code, and the first seconds of an app's other processes, for the calls Android has no
+switch for. Android refuses ordinary apps most of those by itself. Use a test phone with no
+SIM and nothing on it you'd miss.
+
+### Made-up personal data
+
+For findings about contacts, calls or text messages, the box adds one of each to the rooted phone, with numbers kept
+for fiction (202-555-01xx), lets the app read them, and looks for them in its traffic, log and files. They're removed,
+and the permissions taken back, when the capture stops.
+
+## Attack paths
+
+The Attack Paths page takes an attack path report and tests whether each path really works. See
+[attack-paths.md](attack-paths.md).
+
+## The probe app
+
+IPC checks run from **Test Lab Probe**, a small Android app with no special permissions, so
+what it can reach, any app can. The box builds it from [`probe/`](../probe) and installs it
+the first time it's needed. adb's own shell has extra rights, so it wouldn't prove anything.
+
+What it can do is fixed: list what an app exposes, open a screen or link, connect to a
+service, send a broadcast, read from a content provider, and hand a screen an intent that points
+at the probe's own landing screen. If that screen opens, the app started something another app
+chose. The intent can't point anywhere else. What varies is passed in each
+time: the component, action, address and up to 10 simple values. So most follow-up tests need no
+change to the app. A new kind of test is a new operation in `Probe.java`, for a person to
+review, then `bootstrap.sh` again.
+
+- It never inserts, updates or deletes, and it has no network permission.
+- lab-mcp only points it at the app the current run is about.
+- What comes back is saved in the run's `probe` folder. The model is told what was reached,
+  such as column names and row counts, not the values.
+- "Validated" means the component can be reached. It doesn't say how serious that is.
+
+## Other gaps on the box
+
+| Feature | Today | Needed |
+|---|---|---|
+| Smooth live view | About one picture a second | A scrcpy stream for Android, WebDriverAgent's video stream for iPhone |
+| Installing from a file | One APK, or an IPA signed for that iPhone | Split APKs (`.apks`, `.xapk`) |
+| Installing from a store | Opens the page; you tap Install | No dependable automatic way. The phone needs a store account. App Store files are encrypted, so findings about code need your own build |
+| Telling an app's traffic from the phone's | By host name | Per-app attribution, on rooted phones |
+| Mac asleep, or app closed, during a run | The app keeps the Mac from idling to sleep, and with a local model a dropped connection is picked up again. Closing the lid or the app leaves the capture running until stopped | A job runner on the box that finishes the run, and a time limit |
+| Two clients on one phone | A second capture is refused | One lock per phone for the whole run |
+| Blocking changes to servers during a check | The model is told not to | A proxy rule that blocks unwanted requests |
+
+## Code
+
+`mac-app/Sources/LabKit` has all the logic and builds on Linux too. `TestLab` is the
+SwiftUI layer.
+
+```bash
+cd mac-app && swift test
+```
+
+The app needs no extra service on the box: setup is
+[`lab-setup` in JSON mode](setup-protocol.md), tests are `lab-mcp`, and both run over SSH.

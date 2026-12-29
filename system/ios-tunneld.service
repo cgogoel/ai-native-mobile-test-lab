@@ -1,0 +1,11 @@
+[Unit]
+Description=pymobiledevice3 tunneld (iOS 17+ developer tunnel)
+After=network-online.target usbmuxd.service
+
+[Service]
+ExecStart=/usr/local/sbin/pymobiledevice3 remote tunneld
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.pcap
+*.har
+.ruff_cache/
+mac-app/.build/
+*-rules.json
+mac-app/*.app/
+.build/
+*.app/

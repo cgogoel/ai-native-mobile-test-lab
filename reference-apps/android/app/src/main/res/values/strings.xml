@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Marlpost</string><string name="track">Track in Marlpost</string><string name="document">Document</string>
+    <string name="parcel">Parcel</string><string name="gift">Send credits</string><string name="help">Help</string><string name="invite">Invite friends</string>
+    <string name="parcels">Parcels</string><string name="offers">Offers</string><string name="credits">Credits</string><string name="more">More</string>
+</resources>

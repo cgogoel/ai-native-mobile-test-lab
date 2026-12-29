@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An ordinary app with no special permissions, so what it can reach, any app can reach.
+     QUERY_ALL_PACKAGES only lets it see which apps are installed. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.testlab.probe" android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33"/>
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+  <application android:label="Test Lab Probe" android:allowBackup="false">
+    <activity android:name=".Caller" android:exported="false" android:excludeFromRecents="true"/>
+    <!-- Open to other apps on purpose: a redirect test asks the app under test to open it. -->
+    <activity android:name=".Landing" android:exported="true" android:excludeFromRecents="true" android:taskAffinity=""
+        android:theme="@android:style/Theme.NoDisplay">
+      <intent-filter>
+        <action android:name="org.testlab.probe.LAND"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+      </intent-filter>
+    </activity>
+    <activity android:name=".SelfTest" android:exported="false" android:launchMode="singleTop" android:excludeFromRecents="true" android:taskAffinity=""/>
+    <!-- Not open to anyone: an app can read the one document it's handed, and only while it's handed over. -->
+    <provider android:name=".Documents" android:authorities="org.testlab.probe.documents" android:exported="false" android:grantUriPermissions="true"/>
+  </application>
+  <!-- Only adb can start an instrumentation, so other apps can't make the probe do anything. -->
+  <instrumentation android:name=".Probe" android:targetPackage="org.testlab.probe"/>
+</manifest>

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# phone-screen - show lab phone screens on your Mac with scrcpy, over SSH.
+#
+# Install on the Mac:
+#   brew install scrcpy android-platform-tools
+#   install -m 755 phone-screen /usr/local/bin/phone-screen   (or ~/bin)
+#
+# Usage:
+#   phone-screen list                    phones the box knows about
+#   phone-screen status                  phonectl status on the box
+#   phone-screen <name...|all> [--start] [-- extra scrcpy args]
+#                                        open one scrcpy window per phone;
+#                                        --start powers them on first
+#   phone-screen close                   close the SSH tunnel
+#
+# Examples:
+#   phone-screen pixel4
+#   phone-screen all --start
+#   phone-screen razr -- --record ~/Desktop/razr.mp4 --max-size 1024
+#
+# How it works: one SSH tunnel carries the box's adb server (port 5037) and
+# one scrcpy port per phone (27183 upward) to the Mac. While the tunnel is
+# open, adb on the Mac talks to the box's phones; your Mac's own adb comes
+# back after `phone-screen close`.
+#
+# Environment:
+#   PHONE_SCREEN_HOST   SSH host alias for the claude user on the box
+#                       (default testbox-claude)
+
+set -euo pipefail
+
+HOST="${PHONE_SCREEN_HOST:-testbox-claude}"
+BASE_PORT=27183
+MAX_PHONES=8
+SOCK="$HOME/.ssh/phone-screen-$HOST.sock"
+
+die() { echo "phone-screen: $*" >&2; exit 1; }
+log() { echo "phone-screen: $*" >&2; }
+
+need() { command -v "$1" >/dev/null || die "$1 not found - brew install ${2:-$1}"; }
+
+remote() { ssh -o BatchMode=yes "$HOST" "$@"; }
+
+tunnel_up() { ssh -S "$SOCK" -O check "$HOST" >/dev/null 2>&1; }
+
+open_tunnel() {
+  tunnel_up && return
+  # adb versions must match, or the Mac's adb client kills the box's server.
+  local mine theirs
+  mine=$(adb version | awk '/Android Debug Bridge version/ { print $5 }')
+  theirs=$(remote adb version | awk '/Android Debug Bridge version/ { print $5 }')
+  if [[ $mine != "$theirs" ]]; then
+    die "adb version mismatch (Mac $mine, box $theirs) - update both to the latest platform-tools"
+  fi
+  remote adb start-server >/dev/null 2>&1 || die "could not start adb on $HOST"
+  # Free port 5037 on the Mac (this only reaches the Mac's own server
+  # because the tunnel isn't up yet).
+  adb kill-server >/dev/null 2>&1 || true
+  local fwd=(-L 5037:localhost:5037) i
+  for ((i = 0; i < MAX_PHONES; i++)); do
+    fwd+=(-L "$((BASE_PORT + i)):localhost:$((BASE_PORT + i))")
+  done
+  ssh -fNM -S "$SOCK" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 "${fwd[@]}" "$HOST" \
+    || die "could not open the SSH tunnel to $HOST"
+  log "tunnel to $HOST open"
+}
+
+close_tunnel() {
+  if tunnel_up; then
+    ssh -S "$SOCK" -O exit "$HOST" >/dev/null 2>&1 || true
+    log "tunnel closed"
+  else
+    log "no tunnel open"
+  fi
+}
+
+main() {
+  need ssh
+  local cmd=${1:-}
+  case $cmd in
+    ""|-h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    list)   remote phonectl list; exit ;;
+    status) remote phonectl status; exit ;;
+    close)  close_tunnel; exit ;;
+  esac
+
+  need adb android-platform-tools
+  need scrcpy
+
+  local want=() start=0 extra=() name
+  while (($#)); do
+    case $1 in
+      --start) start=1 ;;
+      --) shift; extra=("$@"); break ;;
+      *) want+=("$1") ;;
+    esac
+    shift
+  done
+  ((${#want[@]})) || die "name at least one phone, or 'all'"
+  if [[ ${want[0]} == all ]]; then
+    want=()
+    while read -r name _; do want+=("$name"); done < <(remote phonectl list)
+  fi
+  ((${#want[@]} <= MAX_PHONES)) || die "at most $MAX_PHONES phones at once"
+
+  if ((start)); then
+    local n
+    for n in "${want[@]}"; do remote phonectl start "$n"; done
+  fi
+
+  open_tunnel
+
+  local i=0 serial pids=()
+  for name in "${want[@]}"; do
+    serial=$(remote phonectl serial "$name") || die "unknown phone '$name'"
+    log "opening $name ($serial)"
+    scrcpy -s "$serial" --force-adb-forward --port="$((BASE_PORT + i))" \
+      --window-title="$name" ${extra[@]+"${extra[@]}"} &
+    pids+=($!)
+    i=$((i + 1))
+    sleep 1
+  done
+  log "close the windows when done; run 'phone-screen close' to drop the tunnel"
+  wait "${pids[@]}"
+}
+
+main "$@"

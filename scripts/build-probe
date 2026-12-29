@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# build-probe - build the probe app from source with Ubuntu's own packages.
+#   build-probe <source-folder> <output.apk> <keystore>
+# The keystore is made on first use and kept, so a rebuilt probe installs over the old one.
+# Needs: aapt apksigner zipalign dalvik-exchange android-sdk-platform-23 default-jdk-headless
+set -euo pipefail
+[[ $# -eq 3 ]] || { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+SRC=$(cd "$1" && pwd) OUT=$2 KEY=$3
+JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
+[[ -f $JAR ]] || { echo "build-probe: $JAR not found" >&2; exit 1; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir "$T/classes"
+if [[ ! -f $KEY ]]; then
+  (umask 077; keytool -genkeypair -keystore "$KEY" -storetype PKCS12 -storepass testlab -alias probe \
+    -keyalg RSA -keysize 2048 -validity 10950 -dname "CN=Test Lab Probe" >/dev/null 2>&1)
+fi
+aapt package -f -M "$SRC/AndroidManifest.xml" -I "$JAR" -F "$T/a.apk"
+# --release 8 can't be combined with android.jar, which replaces Java's own classes
+javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$JAR" -d "$T/classes" \
+  "$SRC"/src/org/testlab/probe/*.java 2>"$T/javac.log" || { cat "$T/javac.log" >&2; exit 1; }
+dalvik-exchange --dex --min-sdk-version=23 --output="$T/classes.dex" "$T/classes"
+(cd "$T" && aapt add a.apk classes.dex >/dev/null)
+zipalign -f 4 "$T/a.apk" "$T/b.apk"
+apksigner sign --ks "$KEY" --ks-pass pass:testlab --min-sdk-version 23 --out "$T/c.apk" "$T/b.apk"
+install -m 644 "$T/c.apk" "$OUT"

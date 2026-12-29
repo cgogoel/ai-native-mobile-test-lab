@@ -1,0 +1,7 @@
+out/
+build/
+.gradle/
+local.properties
+*.p12
+xcuserdata/
+DerivedData/

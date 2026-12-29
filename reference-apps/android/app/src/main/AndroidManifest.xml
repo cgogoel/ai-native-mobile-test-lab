@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.READ_CONTACTS"/>
+    <uses-permission android:name="android.permission.CALL_PHONE"/>
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>
+    <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+    <permission android:name="com.marlpost.permission.OPS" android:protectionLevel="signature"/>
+    <uses-permission android:name="com.marlpost.permission.OPS"/>
+
+    <application
+        android:name=".App"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/transfer"
+        android:fullBackupContent="@xml/backup"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Marlpost">
+
+        <activity android:name=".ui.MainActivity" android:exported="true" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.LinkActivity" android:exported="true" android:noHistory="true" android:theme="@style/Theme.Marlpost.Clear">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="marlpost"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.ShareActivity" android:exported="true" android:noHistory="true" android:theme="@style/Theme.Marlpost.Clear">
+            <intent-filter android:label="@string/track">
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.DocActivity" android:exported="true" android:label="@string/document">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:mimeType="text/html"/>
+                <data android:mimeType="text/plain"/>
+                <data android:mimeType="text/csv"/>
+                <data android:mimeType="image/svg+xml"/>
+                <data android:mimeType="application/pdf"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.CallDriverActivity" android:exported="true" android:noHistory="true" android:theme="@style/Theme.Marlpost.Clear">
+            <intent-filter>
+                <action android:name="com.marlpost.app.CALL_DRIVER"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.ParcelActivity" android:exported="false" android:label="@string/parcel"/>
+        <activity android:name=".ui.GiftActivity" android:exported="false" android:label="@string/gift"/>
+        <activity android:name=".ui.PageActivity" android:exported="false"/>
+        <activity android:name=".ui.HelpActivity" android:exported="false" android:label="@string/help"/>
+        <activity android:name=".ui.InviteActivity" android:exported="false" android:label="@string/invite"/>
+
+        <receiver android:name=".OpsReceiver" android:exported="true" android:permission="com.marlpost.permission.OPS">
+            <intent-filter><action android:name="com.marlpost.app.OPS"/></intent-filter>
+        </receiver>
+        <receiver android:name=".ReplyReceiver" android:exported="false"/>
+
+        <provider android:name=".data.ReceiptProvider" android:authorities="com.marlpost.app.receipts" android:exported="true"/>
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="com.marlpost.app.files" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/shared"/>
+        </provider>
+    </application>
+</manifest>

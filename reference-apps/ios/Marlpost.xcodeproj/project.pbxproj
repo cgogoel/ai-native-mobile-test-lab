@@ -1,0 +1,32 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1; classes = {}; objectVersion = 77;
+	objects = {
+		05541A2670DD1A5682A5591E = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Marlpost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		9549393FD4AE603AEE9BB31A = {isa = PBXFileSystemSynchronizedRootGroup; path = Marlpost; sourceTree = "<group>"; };
+		68C2F0582D400B9F41A9FF24 = {isa = PBXGroup; children = (05541A2670DD1A5682A5591E); name = Products; sourceTree = "<group>"; };
+		D1E3DC61D70F7897A117D1CC = {isa = PBXGroup; children = (9549393FD4AE603AEE9BB31A, 68C2F0582D400B9F41A9FF24); sourceTree = "<group>"; };
+		B9B602501D2E54AC35B50B04 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		9FC01019E0A507F3A054D69C = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		AC0D0E9C70B8F573032C1234 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		EB3406EE022C0D4C3A3B4A24 = {isa = PBXNativeTarget; buildConfigurationList = 9D4349ED137758E777510839; buildPhases = (B9B602501D2E54AC35B50B04, 9FC01019E0A507F3A054D69C, AC0D0E9C70B8F573032C1234); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (9549393FD4AE603AEE9BB31A); name = Marlpost; productName = Marlpost; productReference = 05541A2670DD1A5682A5591E; productType = "com.apple.product-type.application"; };
+		8D2C3C2ED77611B316AC5D4E = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 1600; }; buildConfigurationList = BCE398C33E2CF7F043E7F114; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = D1E3DC61D70F7897A117D1CC; preferredProjectObjectVersion = 77; productRefGroup = 68C2F0582D400B9F41A9FF24; projectDirPath = ""; projectRoot = ""; targets = (EB3406EE022C0D4C3A3B4A24); };
+		9B81C0DC4A255AE59558A050 = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 418; MARKETING_VERSION = 4.1.8; DEVELOPMENT_TEAM = ""; PRODUCT_BUNDLE_IDENTIFIER = com.marlpost.app; PRODUCT_NAME = Marlpost;
+				GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; TARGETED_DEVICE_FAMILY = 1; SWIFT_VERSION = 5.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O"; GCC_OPTIMIZATION_LEVEL = s; DEAD_CODE_STRIPPING = YES; COPY_PHASE_STRIP = YES; STRIP_INSTALLED_PRODUCT = YES; STRIP_STYLE = all; STRIP_SWIFT_SYMBOLS = YES;
+				DEPLOYMENT_POSTPROCESSING = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; SWIFT_REFLECTION_METADATA_LEVEL = none; ENABLE_NS_ASSERTIONS = NO; VALIDATE_PRODUCT = YES;
+			}; name = Release; };
+		F594162FBB4E1D423B846C39 = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 418; MARKETING_VERSION = 4.1.8; DEVELOPMENT_TEAM = ""; PRODUCT_BUNDLE_IDENTIFIER = com.marlpost.app; PRODUCT_NAME = Marlpost;
+				GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; TARGETED_DEVICE_FAMILY = 1; SWIFT_VERSION = 5.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); ENABLE_USER_SCRIPT_SANDBOXING = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; ONLY_ACTIVE_ARCH = YES; DEBUG_INFORMATION_FORMAT = dwarf;
+			}; name = Debug; };
+		EE45F048828EE5380D815097 = {isa = XCBuildConfiguration; buildSettings = {}; name = Release; };
+		F52C1662A19C5D1E4A8E7D07 = {isa = XCBuildConfiguration; buildSettings = {}; name = Debug; };
+		9D4349ED137758E777510839 = {isa = XCConfigurationList; buildConfigurations = (F594162FBB4E1D423B846C39, 9B81C0DC4A255AE59558A050); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		BCE398C33E2CF7F043E7F114 = {isa = XCConfigurationList; buildConfigurations = (F52C1662A19C5D1E4A8E7D07, EE45F048828EE5380D815097); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+	};
+	rootObject = 8D2C3C2ED77611B316AC5D4E;
+}

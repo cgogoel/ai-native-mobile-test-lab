@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView android:id="@+id/about" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="16sp" android:text="Credits go straight to the other person and can't be taken back."/>
+    <EditText android:id="@+id/to" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Marlpost name" android:inputType="text"/>
+    <EditText android:id="@+id/amount" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Amount" android:inputType="number"/>
+    <com.google.android.material.button.MaterialButton android:id="@+id/send" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Send credits"/>
+    <TextView android:id="@+id/state" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="16dp"/>
+</LinearLayout>

@@ -1,0 +1,8 @@
+<resources>
+    <color name="tide">#0B5563</color><color name="sand">#F4EFE6</color><color name="coral">#E4572E</color>
+    <style name="Theme.Marlpost" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">@color/tide</item><item name="colorSecondary">@color/coral</item><item name="android:colorBackground">@color/sand</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement" xmlns:tools="http://schemas.android.com/tools" tools:targetApi="35">true</item>
+    </style>
+    <style name="Theme.Marlpost.Clear" parent="Theme.Marlpost"><item name="android:windowIsTranslucent">true</item><item name="android:windowBackground">@android:color/transparent</item></style>
+</resources>

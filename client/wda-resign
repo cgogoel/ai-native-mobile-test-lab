@@ -1,0 +1,224 @@
+#!/bin/bash
+# wda-resign - renew WebDriverAgent's signing from your Mac, without moving the iPhone.
+#
+# A free Apple ID signs apps for 7 days. This rebuilds and re-signs WebDriverAgent
+# on the Mac, copies it to the test box, and the box installs it over USB.
+#
+# Needs: the one-time WebDriverAgent setup in docs/phone-setup.md (project signed in
+# Xcode, installed on the iPhone once), and SSH to the box as the lab user.
+#
+#   wda-resign               renew now
+#   wda-resign --if-needed   renew only if under 3 days are left
+#   wda-resign --status      show when the signing expires
+#   wda-resign --schedule    check daily at 10:00 (and on wake if the Mac was asleep)
+#   wda-resign --unschedule  stop the daily check
+#
+# Environment: WDA_HOST (default testbox-claude), WDA_DIR (default ~/WebDriverAgent),
+#              WDA_PHONE (default: the first ios line in the box's capture.conf)
+
+# Written for macOS's own bash 3.2.
+set -euo pipefail
+
+HOST="${WDA_HOST:-testbox-claude}"
+DIR="${WDA_DIR:-$HOME/WebDriverAgent}"
+WORK="$HOME/Library/Caches/wda-resign"
+STATE="$WORK/expires"
+LOG="$HOME/Library/Logs/wda-resign.log"
+AGENT="$HOME/Library/LaunchAgents/com.mobile-test-lab.wda-resign.plist"
+LABEL="com.mobile-test-lab.wda-resign"
+RENEW_WITHIN=3
+SCHEDULED=0
+STASHED=""
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+fail() {
+  log "FAILED: $*" >&2
+  if ((SCHEDULED)); then
+    osascript -e 'display notification "See ~/Library/Logs/wda-resign.log" with title "WebDriverAgent re-signing failed"' >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+epoch() { date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" '+%s'; }
+local_time() { date -r "$(epoch "$1")" '+%a %d %b %Y, %H:%M'; }
+hours_left() { echo $((($(epoch "$1") - $(date '+%s')) / 3600)); }
+
+decode_profile() { security cms -D -i "$1" 2>/dev/null; }
+profile_expiry() { decode_profile "$1" | plutil -extract ExpirationDate raw -o - -; }
+
+status() {
+  if [[ ! -s $STATE ]]; then
+    echo "No renewal recorded yet on this Mac. Run: wda-resign"
+    return
+  fi
+  local exp h
+  exp=$(cat "$STATE")
+  h=$(hours_left "$exp")
+  if ((h < 0)); then
+    echo "Expired $(local_time "$exp"). Run: wda-resign"
+  else
+    echo "WebDriverAgent signing expires $(local_time "$exp") ($((h / 24)) days, $((h % 24)) hours left)"
+  fi
+}
+
+schedule() {
+  local me
+  me="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mkdir -p "$(dirname "$AGENT")" "$(dirname "$LOG")"
+  cat >"$AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$me</string><string>--if-needed</string><string>--scheduled</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>WDA_HOST</key><string>$HOST</string>
+    <key>WDA_DIR</key><string>$DIR</string>
+    <key>WDA_PHONE</key><string>${WDA_PHONE:-}</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$(id -u)" "$AGENT"
+  echo "Scheduled: checks daily at 10:00, renews when under $RENEW_WITHIN days are left."
+  echo "Log: $LOG"
+}
+
+unschedule() {
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$AGENT"
+  echo "Daily check removed."
+}
+
+# Xcode reuses a cached provisioning profile until it expires, so set this app's
+# profiles aside to make it request a new one. They're put back if anything fails.
+stash_profiles() {
+  local d f
+  STASHED="$WORK/old-profiles"
+  mkdir -p "$STASHED"
+  for d in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+           "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+    [[ -d $d ]] || continue
+    for f in "$d"/*.mobileprovision; do
+      [[ -f $f ]] || continue
+      # Match the whole app id, "<team>.<bundle>", in the decoded profile
+      if [[ $(decode_profile "$f") == *".$BUNDLE</string>"* ]]; then
+        printf '%s\n' "$d" >"$STASHED/$(basename "$f").from"
+        mv "$f" "$STASHED/"
+      fi
+    done
+  done
+}
+restore_profiles() {
+  local f d
+  [[ -n $STASHED ]] || return 0
+  for f in "$STASHED"/*.mobileprovision; do
+    [[ -f $f && -f $f.from ]] || continue
+    d=$(cat "$f.from")
+    [[ -e $d/$(basename "$f") ]] || cp "$f" "$d/"
+  done
+}
+
+renew() {
+  local app exp ipa cur left line
+  [[ -d $DIR/WebDriverAgent.xcodeproj ]] || fail "no WebDriverAgent project in $DIR (set WDA_DIR)"
+  command -v xcodebuild >/dev/null || fail "Xcode isn't installed"
+  mkdir -p "$WORK"
+
+  # The iPhone's name, UDID and runner bundle id come from the box's own config.
+  line=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST" 'cat ~/lab/capture.conf' </dev/null |
+    awk -v want="${WDA_PHONE:-}" '$1 !~ /^#/ && $2 == "ios" && (want == "" || $1 == want) && !n { print; n = 1 }') ||
+    fail "can't read capture.conf over SSH from $HOST (is the box on, and Tailscale connected?)"
+  [[ -n $line ]] || fail "no ios phone in the box's capture.conf"
+  read -r NAME _ UDID COL4 BUNDLE <<<"$line"
+  [[ $BUNDLE == *.xctrunner ]] || fail "$NAME has no WebDriverAgent bundle id (…xctrunner) in capture.conf column 5"
+  [[ $UDID =~ ^[A-Za-z0-9-]+$ && $NAME =~ ^[A-Za-z0-9._-]+$ ]] || fail "odd name or UDID in capture.conf"
+  ssh -o BatchMode=yes "$HOST" "test ! -e ~/lab/captures/.active/$NAME" </dev/null ||
+    fail "$NAME is being captured right now - try again when the test is done"
+
+  log "Building and signing $BUNDLE for $NAME (a few minutes)"
+  stash_profiles
+  trap restore_profiles EXIT
+  if ! xcodebuild clean build-for-testing \
+      -project "$DIR/WebDriverAgent.xcodeproj" -scheme WebDriverAgentRunner \
+      -destination 'generic/platform=iOS' -derivedDataPath "$WORK/build" \
+      -allowProvisioningUpdates >"$WORK/xcodebuild.log" 2>&1 </dev/null; then
+    grep -E 'error:' "$WORK/xcodebuild.log" | sort -u | tail -5 >&2 || true
+    fail "Xcode build failed - full log: $WORK/xcodebuild.log"
+  fi
+
+  app="$WORK/build/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+  [[ -f $app/embedded.mobileprovision ]] || fail "the build has no provisioning profile: $app"
+  cur=$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")
+  [[ $cur == "$BUNDLE" ]] || fail "built $cur, but the box expects $BUNDLE"
+  [[ $(decode_profile "$app/embedded.mobileprovision") == *"$UDID"* ]] ||
+    fail "the new profile doesn't include $NAME - plug it into the Mac once and build from Xcode"
+  exp=$(profile_expiry "$app/embedded.mobileprovision")
+  left=$(hours_left "$exp")
+  ((left > RENEW_WITHIN * 24)) || fail "Xcode reused an old profile (expires $(local_time "$exp"))"
+
+  log "Signed until $(local_time "$exp"). Installing from the box"
+  mkdir -p "$WORK/ipa/Payload"
+  ditto "$app" "$WORK/ipa/Payload/WebDriverAgentRunner-Runner.app"
+  ipa="$WORK/wda.ipa"
+  ditto -c -k --keepParent "$WORK/ipa/Payload" "$ipa"
+  scp -q -o BatchMode=yes "$ipa" "$HOST:lab/captures/.wda.ipa" || fail "couldn't copy the app to $HOST"
+  # shellcheck disable=SC2029  # UDID is checked above and meant to expand here
+  ssh -o BatchMode=yes "$HOST" "bash -lc 'timeout 180 pymobiledevice3 apps install ~/lab/captures/.wda.ipa --udid $UDID'" </dev/null ||
+    fail "the box couldn't install it (is $NAME plugged in and unlocked?)"
+  printf '%s\n' "$exp" >"$STATE"
+  STASHED=""
+
+  # Start it once to be sure iOS accepts it. A locked phone fails this, so only warn.
+  if [[ $COL4 =~ ^ap:([0-9.]+)$ ]]; then
+    # shellcheck disable=SC2029
+    if ssh -o BatchMode=yes "$HOST" "bash -lc '
+        timeout 45 pymobiledevice3 developer dvt xcuitest $BUNDLE --tunnel $UDID >/dev/null 2>&1 &
+        for i in \$(seq 1 40); do
+          curl -s -m 2 http://${BASH_REMATCH[1]}:8100/status 2>/dev/null | grep -q ready && exit 0
+          sleep 1
+        done
+        exit 1'" </dev/null; then
+      log "WebDriverAgent starts on $NAME"
+    else
+      log "Installed, but it didn't start. Unlock $NAME and try start_wda. If iOS says the"
+      log "developer isn't trusted: Settings > General > VPN & Device Management > Trust"
+    fi
+  fi
+  log "Done. $(status)"
+}
+
+MODE=renew
+while (($#)); do
+  case $1 in
+    --if-needed) MODE=if-needed ;;
+    --scheduled) SCHEDULED=1 ;;
+    --status) MODE=status ;;
+    --schedule) MODE=schedule ;;
+    --unschedule) MODE=unschedule ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (try --help)" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+case $MODE in
+  status) status ;;
+  schedule) schedule ;;
+  unschedule) unschedule ;;
+  renew) renew ;;
+  if-needed)
+    if [[ -s $STATE ]] && (($(hours_left "$(cat "$STATE")") > RENEW_WITHIN * 24)); then
+      log "Nothing to do. $(status)"
+    else
+      renew
+    fi ;;
+esac

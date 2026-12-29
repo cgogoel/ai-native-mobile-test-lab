@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>CFBundleDisplayName</key><string>Marlpost</string>
+	<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.marlpost.app</string><key>CFBundleURLSchemes</key><array><string>marlpost</string></array></dict></array>
+	<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Form</string><key>LSHandlerRank</key><string>Alternate</string><key>LSItemContentTypes</key><array><string>public.html</string><string>public.svg-image</string></array></dict></array>
+	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
+	<key>UIFileSharingEnabled</key><true/>
+	<key>ITSAppUsesNonExemptEncryption</key><false/>
+	<key>UILaunchScreen</key><dict/>
+	<key>NSAppTransportSecurity</key><dict><key>NSExceptionDomains</key><dict>
+		<key>cfg.marlpost.example</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+		<key>help.marlpost.example</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+	</dict></dict>
+</dict></plist>

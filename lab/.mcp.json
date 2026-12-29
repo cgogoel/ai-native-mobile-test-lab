@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "lab": {
+      "command": "/usr/local/bin/lab-mcp"
+    }
+  }
+}

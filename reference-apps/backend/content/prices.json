@@ -1,0 +1,1 @@
+{"carrier": "Quay Couriers", "valid": "2027-06-30", "formula": "function surcharge(zone) { return zone === 'island' ? 2.5 : 0; }"}

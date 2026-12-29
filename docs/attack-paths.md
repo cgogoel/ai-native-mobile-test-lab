@@ -1,0 +1,80 @@
+# Attack paths
+
+An attack path is a way from an outside position (someone on the network, another app) to something worth
+having, through several weaknesses. A path is only real if every weakness on it is real **and** each one
+leads to the next. The Mac app's Attack Paths page tests both, and shows which paths hold.
+
+## Use it
+
+1. Open **Attack Paths** and import the report (`.md`). Add its triage page (`.html`) if there is one:
+   it tells the tests which hosts and code each weakness is about. **Show an Example** loads an invented one.
+2. Choose a path, then **Test This Path**. That turns on its testable pieces on the New Test page.
+   To see code that arrives as an update, turn on "Clear the app's data first".
+3. Already tested this app? **Use a Past Test** checks the pieces that only need a recording against one the
+   box still has, without using the phone.
+4. Run the test, then go back. The page uses the results of every test you've run of that report.
+
+## What the graph shows
+
+| | Meaning |
+|---|---|
+| Thick red line | A valid path: every weakness and hand-off on it was validated |
+| Thick line in other colours | No path is valid yet. This is the one closest to it, coloured by what's been shown |
+| Box | A weakness, with its hand-offs. It's validated only when all of them are |
+| Green, crossed shield | Tested, and it didn't hold. Paths through it are blocked |
+| Dashed | Not tested, or the test couldn't tell |
+| Attacker positions | Assumed. Nothing tests whether someone can get there |
+
+A path can have several ways through. The best one is highlighted; choose another at the top.
+
+The newest test that settled a piece counts. One that couldn't tell doesn't undo it. What the report itself
+says ("Confirmed", "Theoretical") is shown under Details, and never counts as a result.
+
+Under **Details** you can change which check a piece gets, move a hand-off to another weakness, or decide
+a piece yourself, for example after reading the code. Those are marked "Decided by you".
+
+## Change replies and craft input
+
+Some hand-offs only show when something is wrong on purpose. Turn on **Change replies and craft input** for the
+test (Test This Path does it when a piece needs it). Use it only on apps you're allowed to test. The kinds are
+fixed on the box; the model works out from the finding which to use, where, and with what.
+
+| What | How | Shows |
+|---|---|---|
+| Changed download | Code the app downloaded in an earlier test is served with other bytes and **the same code**, with the new hash in the reply that names it. The app is restarted, and the box reads what it runs | The app doesn't check who made the code |
+| Changed script | The same for a .js file an app fetches for itself: a comment is added at its end. On an iPhone the lab can only see whether the app then reports the new version | The app doesn't check who made the script |
+| Changed value or message | One value in a JSON reply, or text in a readable raw message, becomes a marker | The app trusts that reply |
+| Test page | A page the box answers for itself lists the app functions it can see, and calls none | Pages from elsewhere reach native code |
+| Test document | The probe app hands over an HTML, SVG, text, Excel or Word file with a small script that reports that it ran | A viewer runs script from a document |
+| Decoy file | A marker file in the app's private storage (rooted phone), removed when the capture stops | Crafted input can read private files, without reading a real one |
+
+Requests to servers are never changed, and nothing goes to an address the lab doesn't answer for. Every change
+is noted in `altered.jsonl`, and the run is marked, because the app isn't behaving normally in it.
+
+## Limits
+
+Nothing here carries working attack code: markers show that a flaw is there, not everything it could do. A file
+that's signed inside, or isn't an archive or a script, can't be changed without also changing its code, so that comes out
+"partial" or isn't tried. A refused change can look the same as one that wasn't used yet.
+
+## The report
+
+Markdown, with these parts. Only the graph is required.
+
+- `# <App> attack paths`, and somewhere ``Package `com.example.app`, version 1.0``
+- A Mermaid `flowchart` of all paths. Classes `entry`, `stage` and `goal` say what each box is. Weaknesses
+  are named `#<number> <name>`, and the number is the finding's place in the triage page.
+- **Chain ranking**, a table with `Chain` (`C1 Name`), `Links` (`#1, #4`), `Impact` and `Status`
+- **Chain details**, a `### C1 <objective>` heading for each, with `- **Prerequisites.** ...` lines
+- **Relationship matrix**, a table with `Issue` and `Gives attacker`
+- **Validation plan**, a table with `Chain`, `Transition`, `Condition to verify`, `Evidence source`,
+  `Possible if`, `Control holds if` and `Status`. Each row is one hand-off.
+
+The triage page is HTML whose script holds `const F = [ ... ];`, a JSON list of findings with `v`, `rule`,
+`loc`, `what`, `verdict` and `evidence`.
+
+`mac-app/Sources/LabKit/PathExample.swift` has a complete example.
+
+## Something to try it on
+
+[reference-apps](../reference-apps/README.md) has an Android and an iPhone app made for this, with routes that work and routes that don't.

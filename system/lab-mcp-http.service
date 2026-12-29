@@ -1,0 +1,13 @@
+[Unit]
+Description=Lab MCP server (Streamable HTTP on Tailscale)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=@LAB_USER@
+ExecStart=/usr/local/bin/lab-mcp --http --host @HOST@ --port @PORT@
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

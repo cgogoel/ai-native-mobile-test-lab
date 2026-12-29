@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lab": {
+      "command": "/usr/bin/ssh",
+      "args": ["-T", "-o", "BatchMode=yes", "testbox-claude", "/usr/local/bin/lab-mcp"]
+    }
+  }
+}

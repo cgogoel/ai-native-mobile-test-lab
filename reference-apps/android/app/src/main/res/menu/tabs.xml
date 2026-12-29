@@ -1,0 +1,6 @@
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/tab_parcels" android:title="@string/parcels" android:icon="@drawable/ic_box"/>
+    <item android:id="@+id/tab_offers" android:title="@string/offers" android:icon="@drawable/ic_tag"/>
+    <item android:id="@+id/tab_credits" android:title="@string/credits" android:icon="@drawable/ic_coin"/>
+    <item android:id="@+id/tab_more" android:title="@string/more" android:icon="@drawable/ic_dots"/>
+</menu>
