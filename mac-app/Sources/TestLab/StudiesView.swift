@@ -158,8 +158,10 @@ struct ContextRow: View {
             if !context.files.isEmpty {
                 HStack {
                     Text("Getting these files cost").foregroundStyle(.secondary)
-                    TextField("$", value: Binding(get: { context.dollars }, set: { v in set { $0.dollars = max(0, v) } }), format: .number).labelsHidden().frame(width: 70); Text("dollars and").foregroundStyle(.secondary)
+                    TextField("$", value: Binding(get: { context.dollars }, set: { v in set { $0.dollars = max(0, v) } }), format: .number).labelsHidden().frame(width: 70).disabled(context.unpriced == true); Text("dollars and").foregroundStyle(.secondary)
                     TextField("min", value: Binding(get: { context.minutes }, set: { v in set { $0.minutes = max(0, v) } }), format: .number).labelsHidden().frame(width: 60); Text("minutes for this app").foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle("Paid, price left out", isOn: Binding(get: { context.unpriced == true }, set: { v in set { $0.unpriced = v ? true : nil; if v { $0.dollars = 0 } } })).help("Results then show a dash for the price with the scan, not a total that looks free.")
                 }.font(.callout)
             }
         }.padding(.vertical, 4)
@@ -262,7 +264,7 @@ struct StudyResults: View {
                         [x.context, x.model, x.failed > 0 ? "\(x.runs) (\(x.failed) failed)" : "\(x.runs)", String(format: "%.1f of %d", x.found, works), String(format: "%.1f to %.1f", x.low, x.high), "\(x.ever)", String(format: "%.1f", x.decoys), x.precision.map { "\(Int(($0 * 100).rounded()))%" } ?? "–", String(format: "%.1f", x.weaknesses) + (study.key.map { " of \($0.weaknesses.count)" } ?? ""), String(format: "%.1f", x.unseen)] })
                     grid("Cost of a run", ["Input", "Model", "Scan findings", "Minutes", "Tokens read", "Tokens written", "Dollars"], t.map { x in [x.context, x.model, x.findings == 0 ? "–" : "\(x.findings)", String(format: "%.1f", x.minutes), num(x.read), num(x.written), usd(x.dollars)] })
                     grid("Cost of each working route found", ["Input", "Model", "Tokens", "Minutes", "Dollars", "Minutes with scan", "Dollars with scan"], t.map { x in [x.context, x.model, num(x.tokensPer), x.minutesPer.map { String(format: "%.1f", $0) } ?? "none found", usd(x.dollarsPer), x.allMinutesPer.map { String(format: "%.1f", $0) } ?? "–", usd(x.allDollarsPer)] })
-                    Text("Range is where the average would fall in 95 of 100 repeats. If two ranges overlap a lot, the runs don't show a difference. Runs without a usable answer count as finding nothing, and their cost counts. Dollars are list prices, not what a subscription is billed. Minutes compare models only on the same kind of machine: a local model runs on your Mac, Claude doesn't.").font(.callout).foregroundStyle(.secondary)
+                    Text("Range is where the average would fall in 95 of 100 repeats. If two ranges overlap a lot, the runs don't show a difference. Runs without a usable answer count as finding nothing, and their cost counts. A dash under Dollars with scan means the scan's price was left out. Dollars are list prices, not what a subscription is billed. Minutes compare models only on the same kind of machine: a local model runs on your Mac, Claude doesn't.").font(.callout).foregroundStyle(.secondary)
                 }
             }.padding(18)
         }

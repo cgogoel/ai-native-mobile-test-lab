@@ -9,6 +9,8 @@ public struct Study: Codable, Equatable, Identifiable, Sendable {
         public var id = UUID(), name: String, withApp = false, files: [Input] = []
         /// What it costs to get these files, for each app: a scanner's price and how long its scan takes.
         public var dollars = 0.0, minutes = 0.0
+        /// It costs money, but how much is left out. Then no total with it is shown, rather than one that looks free.
+        public var unpriced: Bool?
         public init(name: String, withApp: Bool = false, files: [Input] = []) { self.name = name; self.withApp = withApp; self.files = files }
         public var isEmpty: Bool { !withApp && files.isEmpty }
     }
@@ -177,7 +179,7 @@ public struct Tally: Identifiable, Equatable, Sendable {
         x.minutes = time / n; x.read = read.map { $0 / n }; x.written = out.map { $0 / n }; x.dollars = price.map { $0 / n }
         if total > 0 {
             x.dollarsPer = price.map { $0 / total }; x.minutesPer = time / total; x.tokensPer = read.flatMap { r in out.map { (r + $0) / total } }
-            x.allDollarsPer = price.map { ($0 + c.dollars * n) / total }; x.allMinutesPer = (time + c.minutes * n) / total
+            x.allDollarsPer = c.unpriced == true ? nil : price.map { ($0 + c.dollars * n) / total }; x.allMinutesPer = (time + c.minutes * n) / total
         }
         return x
     }
@@ -205,7 +207,7 @@ extension Study {
             var r: [String] = [String(i + 1), String(t.round), q(c?.name ?? ""), q(k?.label ?? ""), q((m?.models ?? []).joined(separator: " ")), m?.effort ?? "", t.started.map { ISO8601DateFormatter().string(from: $0) } ?? "", t.map == nil ? "0" : "1", q(t.problem ?? "")]
             r += [String(s.found.count), n(works), String(s.decoys.count), String(s.wrong), String(s.open), String(s.paths), String(s.weaknesses.count), n(key?.weaknesses.count), String(s.named), String(s.unseen), String(t.findings), t.isCut ? "1" : "0"]
             r += [d(m?.seconds), d(u?.modelSeconds), n(u?.input), n(u?.cacheRead), n(u?.cacheWrite), n(u?.output), n(u?.thinking), d(u?.dollars)]
-            r += [n(u?.requests), n(m?.toolCalls), n(m?.toolErrors), n(m?.corrections), d(c?.dollars), d(c?.minutes), q(u?.about ?? "")]
+            r += [n(u?.requests), n(m?.toolCalls), n(m?.toolErrors), n(m?.corrections), c?.unpriced == true ? "paid (price left out)" : d(c?.dollars), d(c?.minutes), q(u?.about ?? "")]
             return r.joined(separator: ",")
         }).joined(separator: "\n") + "\n"
     }

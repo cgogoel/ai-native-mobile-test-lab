@@ -922,10 +922,13 @@ struct Settings: Codable {
 
     private static func ended(_ r: LiveRun) -> Bool { r.transcript.last.map { $0.title == "Finished" || $0.title == "Stopped" } ?? false }
     /// Says which model answered, and when that isn't the one chosen: safeguards can hand a request to another.
-    private func answering(_ m: String, asked: String, _ run: LiveRun) {
+    func answering(_ m: String, asked: String, _ run: LiveRun) {
         let fits = ClaudeModel.fits(asked, m)
         run.add(fits ? .note : .error, "", fits ? "Model: \(m)" : "\(m) is answering, not the \(ClaudeModel.title(asked)) you chose.")
-        if run.record.setup?.models?.contains(m) != true { run.record.setup?.models = (run.record.setup?.models ?? []) + [m] }
+        // Read first, then write. "record.setup?.models = record.setup…" reads the record while it's being changed, which stops the app
+        guard var setup = run.record.setup, setup.models?.contains(m) != true else { return }
+        setup.models = (setup.models ?? []) + [m]
+        run.record.setup = setup
     }
     private func record(_ e: AgentEvent, _ run: LiveRun) {
         if case .partial(let s) = e { run.writing.add(s); return }

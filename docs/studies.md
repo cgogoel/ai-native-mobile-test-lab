@@ -8,7 +8,8 @@ shows what was found next to what it took.
 
 1. **App file** and app ID. The study keeps its own copy.
 2. **Inputs.** Each is the app, a set of files, or both. Add everything a scanner makes for the app to one input.
-   Enter what the scan cost and how long it took, if you want those counted.
+   Enter what the scan cost and how long it took, if you want those counted. For a paid scan whose price you don't
+   want to give, tick **Paid, price left out**: the results then show a dash, not a total that looks free.
 3. **Models.** Claude models can each have their own effort. For a local model you can enter dollars an hour.
 4. **Task.** One skill or prompt, the same for every model.
 5. **Rounds.** Five or more. One run of a model says little: the same model with the same input gives different answers.

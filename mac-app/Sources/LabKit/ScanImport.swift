@@ -222,6 +222,15 @@ public enum ScanImport {
         for (field, words) in names { if let w = words.first(where: { keys[$0] != nil && !out.values.contains(keys[$0]!) }) { out[field] = keys[w] } }
         return out
     }
+    /// A list of the software in an app that isn't in a CycloneDX or SPDX wrapper: every row names a package, on its own or one level down.
+    static func softwareParts(_ j: JSONValue) -> [JSONValue]? {
+        guard let a = j.array, !a.isEmpty else { return nil }
+        let parts = a.compactMap { x -> JSONValue? in
+            [x, x["component"], x["component"]?["properties"]].compactMap { $0 }.last { $0["name"]?.string != nil && ($0["purl"]?.string ?? $0["version"]?.string) != nil }
+        }
+        let marked = a.allSatisfy { $0["bom_ref"] != nil || $0["bom-ref"] != nil || $0["purl"] != nil }
+        return marked && parts.count == a.count ? parts : nil
+    }
     /// The largest list of objects that look like issues, wherever it is in the file.
     static func issueList(_ j: JSONValue) -> [[String: JSONValue]]? {
         var best: [[String: JSONValue]] = []
@@ -229,7 +238,7 @@ public enum ScanImport {
             guard depth < 6 else { return }
             if let a = v.array {
                 let rows = a.compactMap(\.object)
-                if rows.count == a.count, rows.count > best.count {
+                if rows.count == a.count, rows.count > best.count, softwareParts(v) == nil {
                     let c = columns(rows)
                     if c["title"] ?? c["detail"] != nil, c["severity"] ?? c["cwe"] ?? c["rule"] != nil { best = rows; return }
                 }
@@ -265,6 +274,13 @@ public enum ScanImport {
         let c = columns(out)
         return c["title"] ?? c["detail"] == nil ? nil : out
     }
+    /// Tables saved from a web page keep its layout: lists come padded with long rows of spaces, after the words of a button.
+    static func tidy(_ cell: String) -> String {
+        guard cell.contains("    ") else { return cell }
+        var parts = cell.replacingOccurrences(of: #"[ \t\r\n\x{00A0}]{4,}"#, with: "\u{1}", options: .regularExpression).split(separator: "\u{1}").map(String.init)
+        if parts.count > 1, parts[0].lowercased().hasPrefix("show ") { parts.removeFirst() }
+        return parts.joined(separator: ", ")
+    }
     static func csvRows(_ data: Data) -> [[String: JSONValue]]? {
         guard let s = String(data: data, encoding: .utf8), let first = s.split(whereSeparator: \.isNewline).first else { return nil }
         let sep: Character = first.filter { $0 == ";" }.count > first.filter { $0 == "," }.count ? ";" : first.contains("\t") ? "\t" : ","
@@ -283,6 +299,7 @@ public enum ScanImport {
         }
         row.append(cell); if row.contains(where: { !$0.isEmpty }) { rows.append(row) }
         guard rows.count > 1 else { return nil }
+        rows = rows.map { $0.map(tidy) }
         let head = rows[0].map { $0.trimmingCharacters(in: .whitespaces) }
         return rows.dropFirst().map { r in Dictionary(zip(head, r).map { ($0, JSONValue.string($1)) }, uniquingKeysWith: { a, _ in a }) }
     }

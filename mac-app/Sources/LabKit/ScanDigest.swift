@@ -26,6 +26,12 @@ public struct ScanDigest: Equatable, Sendable {
         if let p = Capture.read(data) { return p.digest(limit) }
         if data.prefix(4) == Data([0x50, 0x4B, 3, 4]) || data.prefix(4) == Data("%PDF".utf8) { return ScanDigest(kind: "a file that can't be read here", text: "(Not text. Export the report as SARIF, JSON or CSV.)") }
         let j = JSONValue.parse(data)
+        if let j, let parts = ScanImport.softwareParts(j) {
+            // Known flaws are listed with their part here
+            let flaws = (j.array ?? []).flatMap { x in (x["component"]?["vulnerabilities"]?.array ?? x["vulnerabilities"]?.array ?? []).map { v in "- Known flaw \((v["id"] ?? v["cve_id"] ?? v["cve"] ?? v["name"])?.string ?? "?") (\((v["severity"] ?? (v["ratings"] ?? v["vulnerability"]?["ratings"])?.array?.first?["severity"])?.string ?? "severity not given")) in \((x["component"]?["properties"]?["name"] ?? x["component"]?["name"] ?? x["name"])?.string ?? "?")" } }
+            return cut(flaws.unique + parts.map { x in "- " + [x["group"]?.string, x["name"]?.string, x["version"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }.unique, limit, "a list of the software in the app, \(parts.count) parts", "parts")
+        }
+        if let e = j?["log"]?["entries"]?.array, e.isEmpty { return ScanDigest(kind: "recorded web traffic, 0 requests", text: "(No requests were recorded.)") }
         if let e = j?["log"]?["entries"]?.array { return cut(traffic(e), limit, "recorded web traffic, \(e.count) requests", "hosts") }
         if j?["bomFormat"] != nil || j?["spdxVersion"] != nil || (j?["components"]?.array != nil && j?["specVersion"] != nil) { return software(j!, limit) }
         if let j, j["appsec"] != nil || j["code_analysis"] != nil || j["manifest_analysis"] != nil { return mobSF(j, limit) }
@@ -116,7 +122,7 @@ public struct ScanDigest: Equatable, Sendable {
         let keys = rows[0].keys.sorted { (first.range(of: $0)?.lowerBound ?? first.endIndex) < (first.range(of: $1)?.lowerBound ?? first.endIndex) }
         return cut(rows.map { r in "- " + keys.compactMap { k in
             let v = (r[k]?.string ?? r[k]?.line ?? "").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-            return v.isEmpty ? nil : "\(k): \(v.prefix(220))"
+            return v.isEmpty ? nil : "\(k): \(v.prefix(1200))"
         }.joined(separator: "; ") }, limit, "a table of \(rows.count) rows with \(keys.prefix(8).joined(separator: ", "))", "rows")
     }
     static func software(_ j: JSONValue, _ limit: Int) -> ScanDigest {

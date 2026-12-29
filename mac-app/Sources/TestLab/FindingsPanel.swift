@@ -107,7 +107,7 @@ struct RuleListMenu: View {
     @Environment(AppModel.self) private var model
     @State private var choosing = false
     var body: some View {
-        Menu(model.rules.map { "Rules: \($0.name)" } ?? "Rules") {
+        Menu(model.rules == nil ? "Rules" : "Rules: On") {
             if let r = model.rules { Text("\(r.rules.count) rules matched by name") } else { Text("Matching by each finding's words") }
             Button(model.rules == nil ? "Load Rule List…" : "Load Another…") { choosing = true }
             if model.rules != nil { Button("Remove") { model.removeRules() } }

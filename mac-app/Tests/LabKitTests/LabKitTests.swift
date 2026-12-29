@@ -408,6 +408,37 @@ final class LabKitTests: XCTestCase {
             let got = Set(m.chains.flatMap { c in m.routes(c).compactMap { k.route($0.filter { m.node($0)?.kind == .issue }, in: m) } }); print("PATHS KEY missed", Set(k.routes.map(\.id)).subtracting(got).sorted(), "weak", Set(k.weaknesses.map(\.id)).subtracting(m.nodes.flatMap { Array(k.matches($0.id, in: m)) }).sorted())
         }
     }
+    /// Tables saved from a web page are padded with spaces, and a bare list of packages isn't a list of issues.
+    func testPaddedTablesAndSoftwareLists() throws {
+        let pad = String(repeating: " ", count: 150), files = (1...20).map { "defpackage/a\($0).java" }
+        let api = ScanDigest.read(Data(("API,FILES\n\"Dexloading\",\"Show Files" + pad + files.joined(separator: pad) + "\"\n").utf8), name: "x.csv", limit: 9000)
+        XCTAssertEqual(api.text, "- API: Dexloading; FILES: " + files.joined(separator: ", "))
+        let issues = ScanDigest.read(Data(("NO,ISSUE,SEVERITY,FILES\n1,\"Detects or  prevents\",high,\"Show Files" + pad + files.joined(separator: pad) + "\"\n").utf8), name: "x.csv", limit: 9000)
+        XCTAssertEqual(issues.findings, 1); XCTAssertTrue(issues.text.contains("Detects or  prevents")); XCTAssertTrue(issues.text.contains("a20.java")); XCTAssertFalse(issues.text.contains("Show Files"))
+        let parts = #"[{"id":1,"bom_ref":"pkg:maven/g/okhttp@4","evidence":{"identity":[]},"component":{"bom_ref":"x","properties":{"name":"okhttp","group":"g","version":"4","purl":"pkg:maven/g/okhttp@4"},"vulnerabilities":[{"cve_id":"CVE-2021-1","vulnerability":{"ratings":[{"severity":"high"}]}}]}},{"id":2,"bom_ref":"y","component":{"properties":{"name":"okio","purl":"pkg:maven/g/okio"},"vulnerabilities":[]}}]"#
+        let b = ScanDigest.read(Data(parts.utf8), name: "s.json", limit: 5000)
+        XCTAssertEqual(b.text, "- Known flaw CVE-2021-1 (high) in okhttp\n- g okhttp 4\n- okio"); XCTAssertEqual(b.findings, 0)
+        XCTAssertThrowsError(try ScanImport.parse(Data(parts.utf8), fileName: "s.json"))
+        XCTAssertEqual(ScanDigest.read(Data(#"{"log":{"entries":[]}}"#.utf8), name: "t", limit: 100).text, "(No requests were recorded.)")
+    }
+    /// Noting which model answered must not read a run's record while changing it. On a Mac that stops the whole app.
+    @MainActor func testNotingTheModel() {
+        var r = RunRecord(kind: .validation, label: "l", app: "com.example.app", phone: "p", driver: "Claude", prompt: ""); r.setup = RunSetup()
+        let run = LiveRun(r), m = AppModel(base: temp(), secrets: Secrets())
+        for n in ["claude-opus-5-6", "claude-opus-5-6", "claude-sonnet-5-6"] { m.answering(n, asked: "", run) }
+        XCTAssertEqual(run.record.setup?.models, ["claude-opus-5-6", "claude-sonnet-5-6"])
+        run.record.setup = nil; m.answering("claude-opus-5-6", asked: "", run); XCTAssertNil(run.record.setup)
+    }
+    /// A study made before the price could be left out still opens, and a paid scan never looks free.
+    func testPriceLeftOut() throws {
+        var c = Study.Context(name: "Paid", withApp: true); c.minutes = 12
+        XCTAssertNil(try JSONDecoder().decode(Study.Context.self, from: JSONEncoder().encode(c)).unpriced)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(c), as: UTF8.self).contains("unpriced"))
+        c.unpriced = true
+        var s = Study(name: "s"); s.contexts = [c]; s.models = [.init(driver: UUID(), label: "M")]; s.rounds = 1; s.plan()
+        s.trials[0].problem = "x"
+        XCTAssertTrue(s.csv.contains(",paid (price left out),12.0000,"))
+    }
     @MainActor func testStudyRuns() async throws {
         let base = temp(), demo = DemoTransport(delay: 0.001), m = AppModel(base: base, secrets: Secrets()); await m.connect(using: demo)
         let scan = temp().appendingPathComponent("secret-scanner-name.csv"); try FileManager.default.createDirectory(at: scan.deletingLastPathComponent(), withIntermediateDirectories: true); try Data("ISSUE,SEVERITY,FILES\nHelp over HTTP,high,com.example.shop.Page.open\n".utf8).write(to: scan)
