@@ -104,6 +104,25 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(Judge.judge(ipc, analysis: a, android: false, box: new).verdict, .notTested)
         XCTAssertEqual(Judge.judge(ipc, analysis: a, android: true, box: new).verdict, .inconclusive)
     }
+    func testRefusedConnections() {
+        var f = Finding(id: "a", title: "No pinning", detail: "", severity: .high, source: "x"); f.check = .notPinned; f.hosts = ["pin.example.com"]
+        func v(_ cert: String, _ row: String, _ more: String = "") -> Outcome {
+            Judge.judge(f, analysis: JSONValue.parse(#"{"meta":{"lab_certificate":"\#(cert)"},"hosts":[\#(more)],"refusals":[{"host":"pin.example.com",\#(row)}]}"#)!, android: true)
+        }
+        XCTAssertEqual(v("system", #""refused":1,"how":"refused the certificate","let_through":3,"worked":true"#).verdict, .notReproduced)
+        XCTAssertEqual(v("system", #""refused":1,"how":"refused the certificate","let_through":0"#).verdict, .notReproduced)
+        XCTAssertEqual(v("system", #""refused":2,"how":"closed after seeing the certificate","let_through":3,"worked":true"#).verdict, .notReproduced)
+        XCTAssertEqual(v("system", #""refused":2,"how":"closed after seeing the certificate","let_through":1,"worked":false"#).verdict, .inconclusive)
+        XCTAssertEqual(v("user", #""refused":1,"how":"refused the certificate","let_through":3,"worked":true"#).verdict, .inconclusive)
+        XCTAssertTrue(v("other", #""refused":1,"how":"refused the certificate","let_through":3"#).reason.contains("earlier setup"))
+        XCTAssertEqual(v("system", #""refused":1,"how":"refused the certificate","let_through":1,"worked":true"#, #"{"host":"pin.example.com"}"#).verdict, .inconclusive)   // read at other times
+        XCTAssertEqual(v("system", #""refused":2,"how":"TLS problem","let_through":1,"worked":true"#).verdict, .inconclusive)
+        f.check = .cleartext   // a host nobody could read isn't a host nobody contacted
+        XCTAssertTrue(v("system", #""refused":1,"how":"refused the certificate","let_through":3,"worked":true"#).verdict == .inconclusive)
+        let p = Passing(JSONValue.parse(#"{"automatic":true,"asked_for":["b.com"],"kept_decrypted":["c.com"],"connections":[{"host":"a.com","refused":1,"let_through":2},{"host":"c.com","refused":1,"let_through":2},{"host":"d.com","refused":3}]}"#))
+        XCTAssertEqual(["a.com", "b.com", "c.com", "d.com"].map(p.isPassed), [true, true, false, false])
+        XCTAssertTrue(AgentRules.system(phone: "p", app: "a", passing: true).contains("pass_through")); XCTAssertFalse(AgentRules.system(phone: "p", app: "a").contains("pass_through"))
+    }
     func testPlainHostElsewhereDoesNotValidate() {
         var f = Finding(id: "a", title: "Cleartext", detail: "", severity: .high, source: "x"); f.check = .cleartext; f.hosts = ["mine.com"]
         let a = JSONValue.parse(#"{"hosts":[{"host":"mine.com"}],"plain_http":{"count":1,"examples":["other.com/x"]}}"#)!
@@ -301,7 +320,7 @@ final class LabKitTests: XCTestCase {
         var s = RunSpec(); s.kind = .validation; s.phone = "pixel"; s.app = "com.example.shop"; s.driver = .claude
         s.findings = [Finding(id: "a", title: "Trust manager", detail: "", severity: .high, source: "s", check: .weakTLS), Finding(id: "b", title: "ECB", detail: "", severity: .low, source: "s", check: .weakCrypto), Finding(id: "c", title: "PII", detail: "", severity: .low, source: "s", check: .privateData)]
         await m.start(s); let r = try XCTUnwrap(m.runs.first)
-        XCTAssertEqual(d.log.filter { $0 == "tool:start_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:stop_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:start_trace" }.count, 1)
+        XCTAssertEqual(d.log.filter { $0 == "tool:start_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:stop_capture" }.count, 2); XCTAssertEqual(d.log.filter { $0 == "tool:start_trace" }.count, 2)   // and once more, because a host refused the certificate
         XCTAssertEqual(r.outcomes.first { $0.id == "a" }?.verdict, .partial); XCTAssertTrue(m.store.fileList(r).contains { $0.lastPathComponent == "untrusted.json" })
     }
     // MARK: Skills, local models, generated paths
@@ -1023,7 +1042,7 @@ final class LabKitTests: XCTestCase {
     }
     @MainActor func testValidationWithProbes() async throws {
         let d = DemoTransport(delay: 0.01), m = await connected(d)
-        var able = m.features; XCTAssertTrue(able.appFiles); able.appFiles = false
+        var able = m.features; XCTAssertTrue(able.appFiles && able.passing); able.appFiles = false; able.passing = false
         XCTAssertEqual(able, BoxFeatures(probe: true, recording: true, settings: true, uninstall: true, facts: true, redirect: true, handoffs: true, alter: true, trace: true, guarded: true))
         func f(_ c: Check, _ t: String) -> Finding { Finding(id: t, title: t, detail: "", severity: .low, source: "s", check: c) }
         var s = RunSpec(); s.kind = .validation; s.phone = "pixel"; s.app = "com.x"; s.driver = .claude; s.recordScreen = true

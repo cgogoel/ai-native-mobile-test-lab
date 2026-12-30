@@ -3,7 +3,8 @@ import Foundation
 /// A pretend box with two phones, for trying the app (and testing it) without hardware.
 public final class DemoTransport: Transport, @unchecked Sendable {
     final class World { var phones: [(String, String, String)] = [("pixel", "android", "10.77.0.12"), ("iphone", "ios", "10.77.0.13")]
-        var capturing: [String: String] = [:]; var log: [String] = []; var verified: Set<String> = []; var frames = 0; var probes: [JSONValue] = []; var facts = JSONValue.null; var awake = false; var software = 1; var loaded = false; var removed: Set<String> = [] }
+        var capturing: [String: String] = [:]; var log: [String] = []; var verified: Set<String> = []; var frames = 0; var passed: Set<String> = []
+        var probes: [JSONValue] = []; var facts = JSONValue.null; var awake = false; var software = 1; var loaded = false; var removed: Set<String> = [] }
     let world = Locked(World())
     /// Every tool call and command, for tests.
     public var log: [String] { world.with { $0.log } }
@@ -78,7 +79,7 @@ public final class DemoTransport: Transport, @unchecked Sendable {
         guard let j = JSONValue.parse(line), let id = j["id"] else { return }
         func reply(_ v: JSONValue) { out(JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": v]).line) }
         switch j["method"]?.string {
-        case "tools/list": reply(.object(["tools": .array(["ui_tree", "tap_text", "probe_app", "check_phone", "uninstall_app", "ensure_app", "app_facts", "probe_redirect", "loaded_code", "alter_replies", "start_trace", "plant_entries", "app_file_overview"].map { .object(["name": .string($0), "description": .string("demo")]) }
+        case "tools/list": reply(.object(["tools": .array(["ui_tree", "tap_text", "probe_app", "check_phone", "uninstall_app", "ensure_app", "app_facts", "probe_redirect", "loaded_code", "alter_replies", "start_trace", "plant_entries", "app_file_overview", "pass_through"].map { .object(["name": .string($0), "description": .string("demo")]) }
             + [.object(["name": .string("start_capture"), "inputSchema": .object(["properties": .object(["record_screen": .object([:])])])])])]))
         case "tools/call":
             let n = j["params"]?["name"]?.string ?? "", a = j["params"]?["arguments"] ?? .null
@@ -126,6 +127,11 @@ public final class DemoTransport: Transport, @unchecked Sendable {
                 if op == "service" { r["status"] = .string("denied") }
                 if op == "query" { r["columns"] = .array([.string("_id"), .string("email")]); r["row_count"] = .number(2) }
                 w.probes.append(.object(r)); return (.object(r), false)
+            case "pass_through":
+                func hosts(_ k: String) -> [String] { (a[k]?.array ?? []).compactMap(\.string) }
+                w.passed = w.passed.union(hosts("hosts")).subtracting(hosts("decrypt").contains("*") ? w.passed : Set(hosts("decrypt")))
+                return (.object(["automatic": a["automatic"] ?? .bool(true), "asked_for": .array(w.passed.sorted().map { .string($0) }), "kept_decrypted": .array(hosts("decrypt").filter { $0 != "*" }.map { .string($0) }),
+                    "connections": .array([.object(["host": .string("pinned.example.com"), "refused": .number(1), "how": .string("refused the certificate"), "let_through": .number(2), "decrypted": .number(0), "background": .bool(false)])])]), false)
             case "loaded_code": w.loaded = true; return (.object(["files": Self.handoffs["loaded_code"]!]), false)
             case "start_trace": return (.string("watching"), false)
             case "start_capture":

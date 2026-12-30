@@ -51,6 +51,7 @@ struct LiveRunView: View {
                 Spacer()
                 Pill(text: run.stopRequested && run.phase != .done ? "Stopping" : run.phase.rawValue, color: run.phase.color)
                 Elapsed(from: run.record.started, to: run.record.ended)
+                if run.phase == .running, model.features.passing { ConnectionsButton(run: run) }
                 if run.phase == .done {
                     Button("Dismiss") { model.dismiss(run) }
                     Button("Open Results") { model.dismiss(run); nav.page = .results }.buttonStyle(.borderedProminent)
@@ -80,6 +81,60 @@ struct LiveRunView: View {
             }
         }
     }
+}
+
+/// Connections that refuse the lab's certificate, and what to do about them while the test runs.
+struct ConnectionsButton: View {
+    @Environment(AppModel.self) private var model
+    let run: LiveRun
+    @State private var open = false
+    @State private var state: Passing?
+    @State private var working = false
+    @State private var changed = false
+
+    var body: some View {
+        Button("Connections") { open = true }
+            .help("What refused the lab's certificate, and whether it's let through")
+            .popover(isPresented: $open, arrowEdge: .bottom) { content.frame(width: 460).padding(16).task { await ask {  await model.passing(run) } } }
+    }
+    private func ask(_ work: () async -> Passing?) async { working = true; if let s = await work() { state = s }; working = false }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack { Text("Connections the lab can't read").font(.headline); Spacer(); if working { ProgressView().controlSize(.small) } }
+            Text("An app that refuses the lab's certificate may not load. What refuses is recorded, then let through encrypted, so the app works.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let s = state {
+                Toggle("Let refused connections through", isOn: Binding(get: { s.automatic }, set: { v in change { await model.passing(run, automatic: v) } }))
+                Toggle("Let everything through", isOn: Binding(get: { s.everything }, set: { v in change { v ? await model.passing(run, letThrough: ["*"]) : await model.passing(run, decrypt: ["*"], automatic: true) } }))
+                Text("Nothing can be read while everything goes through. If the app still fails then, the lab's certificate isn't the cause.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                if s.connections.isEmpty { Text("Nothing has refused the lab's certificate so far.").foregroundStyle(.secondary) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(s.connections) { c in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(c.host).lineLimit(1).truncationMode(.middle)
+                                    Text(c.status + (c.background ? ". Probably the phone's own" : "")).font(.callout).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if s.isPassed(c.host) { Button("Read Again") { change { await model.passing(run, decrypt: [c.host]) } }.disabled(s.everything) }
+                                else { Button("Let Through") { change { await model.passing(run, letThrough: [c.host]) } } }
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 260).fixedSize(horizontal: false, vertical: s.connections.count < 5)
+                Divider()
+                HStack {
+                    if changed { Text("Start the app again to use the change.").font(.callout).foregroundStyle(.secondary) }
+                    Spacer()
+                    Button("Refresh") { Task { await ask { await model.passing(run) } } }
+                    if !run.record.app.isEmpty { Button("Restart App") { Task { working = true; await model.relaunch(run); changed = false; working = false } } }
+                }
+            }
+        }.disabled(working)
+    }
+    private func change(_ work: @escaping () async -> Passing?) { Task { await ask(work); changed = true } }
 }
 
 struct TranscriptView: View {

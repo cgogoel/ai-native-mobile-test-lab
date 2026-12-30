@@ -750,6 +750,7 @@ struct Settings: Codable {
             let watching = features.trace && phone.isAndroid && !spec.app.isEmpty && spec.findings.contains { $0.check == .trace || $0.check == .weakCrypto }
             if !spec.app.isEmpty, !run.stopRequested { try await launch(run, spec, t, name, watched: watching) }
             run.phase = .running
+            if features.passing, !spec.app.isEmpty, !run.stopRequested { try await settleRefusals(run, spec, t, name, watched: watching) }
             if features.facts {
                 let batches = await offMain { [findings = spec.findings] in Facts.looks(findings) }
                 if !batches.isEmpty { run.add(.note, "", "Reading the installed app's files.") }
@@ -781,7 +782,7 @@ struct Settings: Codable {
                 prompt = Self.validationPrompt(spec, probe: features.probe && phone.isAndroid, guarded: true); run.record.prompt = prompt
             }
             if let d = spec.driver, !run.stopRequested {
-                let system = AgentRules.system(phone: phone.name, app: spec.app)
+                let system = AgentRules.system(phone: phone.name, app: spec.app, passing: features.passing)
                 run.add(.system, "Instructions", system); run.add(.prompt, "Prompt", prompt)
                 let whole = [prompt, spec.skill?.block ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
                 if let s = spec.skill { run.add(.prompt, "Skill: \(s.name)", s.block) }
@@ -848,6 +849,42 @@ struct Settings: Codable {
         }
         let r = try await t.call("launch_app", a)
         run.add(r.isError ? .error : .note, "", r.text)
+    }
+    /// An app that pins its certificates often stops at its first screen. The box lets what was refused through from the
+    /// next connection on, so starting the app once more gives it a working start.
+    private func settleRefusals(_ run: LiveRun, _ spec: RunSpec, _ t: LabTools, _ name: [String: JSONValue], watched: Bool) async throws {
+        try await Task.sleep(nanoseconds: isDemo ? 1_000_000 : 8_000_000_000)
+        guard !run.stopRequested, let r = try? await t.call("pass_through", name), !r.isError else { return }
+        let refused = Passing(r.value).connections.filter { $0.refused > 0 && $0.decrypted == 0 && !$0.background }
+        guard !refused.isEmpty else { return }
+        run.add(.note, "", "\(refused.prefix(6).map(\.host).joined(separator: ", "))\(refused.count > 6 ? " and \(refused.count - 6) more" : "") refused the lab's certificate. That's recorded, and from now on those connections go through unread. Starting the app again.")
+        _ = try await t.call("stop_app", name.merging(["app_id": .string(spec.app)]) { a, _ in a })
+        if !run.stopRequested { try await launch(run, spec, t, name, watched: watched) }
+    }
+    /// What refused the lab's certificate in a running test. With hosts, changes what is let through or read again.
+    public func passing(_ run: LiveRun, letThrough: [String] = [], decrypt: [String] = [], automatic: Bool? = nil) async -> Passing? {
+        guard let transport, run.phase == .running else { return nil }
+        var a: [String: JSONValue] = ["phone_name": .string(run.record.phone)]
+        if !letThrough.isEmpty { a["hosts"] = .array(letThrough.map { .string($0) }) }
+        if !decrypt.isEmpty { a["decrypt"] = .array(decrypt.map { .string($0) }) }
+        if let automatic { a["automatic"] = .bool(automatic) }
+        do {
+            let t = try await LabTools(transport); defer { Task { await t.close() } }
+            let p = Passing(try await t.need("pass_through", a).value)
+            if letThrough.contains("*") { run.add(.note, "", "You let every connection through unread.") }
+            else if !letThrough.isEmpty { run.add(.note, "", "You let \(letThrough.joined(separator: ", ")) through unread.") }
+            if !decrypt.isEmpty { run.add(.note, "", decrypt == ["*"] ? "You turned reading back on." : "You turned reading back on for \(decrypt.joined(separator: ", ")).") }
+            return p
+        } catch { message = error.localizedDescription; return nil }
+    }
+    public func relaunch(_ run: LiveRun) async {
+        guard let transport, run.phase == .running, !run.record.app.isEmpty else { return }
+        let a: [String: JSONValue] = ["phone_name": .string(run.record.phone), "app_id": .string(run.record.app)]
+        do {
+            let t = try await LabTools(transport); defer { Task { await t.close() } }
+            _ = try await t.call("stop_app", a); try await t.need("launch_app", a)
+            run.add(.note, "", "You started the app again.")
+        } catch { message = error.localizedDescription }
     }
     /// A short capture of its own, before the real one: the app's start, with a certificate the phone doesn't trust.
     private func tryUntrusted(_ run: LiveRun, _ spec: RunSpec, _ phone: Phone, _ label: String, _ t: LabTools) async {

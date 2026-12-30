@@ -25,6 +25,11 @@ enforce the lab's safety rules and always clean up.
 - Web pages in Chrome (Android): use `web_page` (title, URL, text),
   `web_links` (numbered links) and `web_click` (by number or text). They read
   the page directly; `ui_tree` usually shows a browser page as one "Web View".
+- An app that won't load, or shows empty screens or connection errors, may be refusing the lab's
+  certificate. A host that refuses is let through unread from its next connection on, so relaunch the
+  app first. Then `pass_through` shows what was refused and lets more through (`hosts`), or reads it
+  again (`decrypt`). Name as few as get the app working. `hosts: ["*"]` shows whether the lab is the
+  cause at all. Say in the summary which hosts weren't read.
 - If a screen keeps turning off or a phone isn't on the lab Wi-Fi, use
   `check_phone` (`fix: true` corrects what it can).
 - To see what other apps on an Android phone can reach in the app under test, use

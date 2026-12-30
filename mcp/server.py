@@ -27,6 +27,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -49,6 +50,7 @@ import appcode
 import appfacts
 import handoffs
 import observe
+import passthrough
 
 HOME = Path.home()
 LAB = Path(os.environ.get("LAB_DIR", HOME / "lab"))
@@ -251,7 +253,7 @@ ANALYSIS_NOTES = [
     "being tested at the time; a host referred by a page you didn't open usually means a "
     "tab or app that was already open.",
     "tls_failures.client: the phone refused mitmproxy's certificate (certificate pinning, "
-    "or the CA isn't trusted by that app). tls_failures.server: mitmproxy couldn't verify "
+    "or the CA isn't trusted by that app; refusals has the details, host by host). tls_failures.server: mitmproxy couldn't verify "
     "the website's own certificate on the way out - this says nothing about the phone and "
     "is not pinning. QUIC/HTTP3 or TLS-version errors are not pinning either.",
     "long_connections are WebSockets and raw TCP connections. They aren't in hosts or requests, but they were "
@@ -392,6 +394,37 @@ def connections(d: Path) -> dict[str, Any]:
     return out
 
 
+def passed_traffic(pcap: Path, hosts: dict[str, float]) -> dict[str, bool] | None:
+    """For connections let through unread: did the phone go on and send something, once it had the server's own certificate?
+    Told from sizes alone. None if there are no packets to look at."""
+    if not pcap.exists() or pcap.stat().st_size <= 24:
+        return None
+    r = run(["tshark", "-r", str(pcap), "-Y", "tls.handshake.type==1 || tls.record.content_type==23 || tls.record.opaque_type==23", "-T", "fields", "-E", "occurrence=f",
+             "-e", "tcp.stream", "-e", "frame.time_epoch", "-e", "tls.handshake.extensions_server_name", "-e", "tcp.srcport", "-e", "ip.dst", "-e", "tcp.len"],
+            timeout=180, check=False)
+    streams: dict[str, tuple[str, str]] = {}
+    sent: Counter[str] = Counter()
+    for f in (ln.split("\t") for ln in r.stdout.splitlines()):
+        if len(f) != 6 or not f[0]:
+            continue
+        if f[2]:
+            host = f[2].lower()
+            name = host if host in hosts else ""
+        elif f[0] not in streams and f[4] in hosts:
+            name = f[4]
+        else:
+            name = ""
+        # The one that was let through first and its successors; before that the lab was still in between
+        if name and f[0] not in streams and float(f[1]) >= hosts[name] - 1.5:
+            streams[f[0]] = (name, f[3])
+        elif f[0] in streams and f[3] == streams[f[0]][1]:
+            sent[f[0]] += int(f[5] or 0)
+    out = {h: False for h in {n for n, _ in streams.values()}}
+    for s, (h, _) in streams.items():
+        out[h] = out[h] or sent[s] > 150  # more than the end of a handshake (about 75 bytes) or a goodbye
+    return out
+
+
 def analyse(d: Path, top: int = 40) -> dict[str, Any]:
     res: dict[str, Any] = {"run": d.name, "folder": str(d), "notes": ANALYSIS_NOTES}
     meta = d / "meta.json"
@@ -507,6 +540,16 @@ def analyse(d: Path, top: int = 40) -> dict[str, Any]:
 
     lookups: dict[str, set[str]] = {}
     pcap = d / "device.pcap"
+    state = pass_state(d)
+    if state.get("hosts"):
+        res["refusals"] = refusals(state)[:100]
+        through = [x for x in res["refusals"] if x["let_through"]]
+        used = passed_traffic(pcap, {x["host"]: state["hosts"][x["host"]]["since"] or 0 for x in through}) if through else {}
+        for x in through:
+            x["worked"] = used.get(x["host"]) if used is not None else None
+        if through:
+            res["notes"] = [*res["notes"], "Some connections refused the lab's certificate, so they were let through unread (refusals, let_through). worked says whether the "
+                            "app then used the connection with the server's own certificate. What was sent there isn't known: say so, and don't call it safe or unsafe."]
     if pcap.exists() and pcap.stat().st_size > 24:
         r = run(["tshark", "-r", str(pcap), "-Y", "dns.flags.response==0",
                  "-T", "fields", "-e", "dns.qry.name"], timeout=180, check=False)
@@ -660,11 +703,121 @@ def start_frida(phone_name: str) -> str:
     return (r.stderr + r.stdout).strip()
 
 
+def lab_certificate(p: dict[str, Any]) -> str:
+    """Where an Android phone has the lab's certificate: "system" (every app is asked to accept it), "other" (the system
+    has a different one under its name, such as from an earlier setup), "user" (not in the system: most apps ignore
+    it), or "" if that can't be told."""
+    ca = HOME / ".mitmproxy/mitmproxy-ca-cert.pem"
+    try:
+        want = ssl.PEM_cert_to_DER_cert(re.search(r"-----BEGIN CERT.*?END CERTIFICATE-----", ca.read_text(), re.S)[0])  # type: ignore[index]
+        name = run(["openssl", "x509", "-in", str(ca), "-noout", "-subject_hash_old"], timeout=15).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{8}", name):
+            return ""
+        # From Android 14 the ones that count are in a module of their own
+        out = adb(p, "shell", "d=/apex/com.android.conscrypt/cacerts; [ -d $d ] || d=/system/etc/security/cacerts; ls $d | grep -c .; "
+                  f"for f in $d/{name}.*; do [ -f $f ] && echo cert && base64 $f; done", timeout=20, check=False)
+    except (OSError, TypeError, ValueError, LabError, subprocess.TimeoutExpired):
+        return ""
+    first, *certs = re.split(r"(?m)^cert\s*$", out)
+    if not re.fullmatch(r"[1-9]\d*", first.strip()):
+        return ""
+    found = []
+    for c in certs:
+        try:
+            b = base64.b64decode("".join(c.split()))
+            m = re.search(rb"-----BEGIN CERT.*?END CERTIFICATE-----", b, re.S)
+            found.append(ssl.PEM_cert_to_DER_cert(m[0].decode()) if m else b)
+        except ValueError:
+            continue
+    return "system" if want in found else "other" if found else "user"
+
+
+HOST_PATTERN = re.compile(r"^(\*|(\*\.)?[a-z0-9_-]+(\.[a-z0-9_-]+)+)$")
+
+
+def pass_hosts(names: list[str]) -> list[str]:
+    out = [n.strip().lower().rstrip(".") for n in names]
+    if len(out) > 60 or any(not HOST_PATTERN.match(n) for n in out):
+        raise LabError("up to 60 host names, such as api.example.com, *.example.com, or * for everything")
+    return out
+
+
+def pass_want(folder: Path) -> dict[str, Any]:
+    try:
+        return json.loads((folder / "pass.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def pass_state(folder: Path) -> dict[str, Any]:
+    try:
+        return json.loads((folder / "pass_state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def refusals(state: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    for h, x in state.get("hosts", {}).items():
+        r = x["refused"]
+        how = "refused the certificate" if r.get("certificate") else "closed after seeing the certificate" if r.get("after") else "closed during the handshake" if r.get("closed") else "TLS problem" if r else ""
+        out.append({"host": h, "refused": sum(r.values()), "how": how, "let_through": x["passed"], "decrypted": x["decrypted"],
+                    "since": datetime.fromtimestamp(x["since"]).strftime("%H:%M:%S") if x["since"] else None, "background": bool(BACKGROUND_HOSTS.search(h))})
+    return sorted(out, key=lambda x: (x["background"], -x["refused"] - x["let_through"], x["host"]))
+
+
+@mcp.tool()
+def pass_through(phone_name: str, hosts: list[str] | None = None, decrypt: list[str] | None = None, automatic: bool | None = None) -> dict[str, Any]:
+    """For an app that doesn't load, or parts of it that stay empty, because it won't accept the lab's certificate. Shows which
+    connections were refused, and lets the ones you name through encrypted and unread, so the app works again. By default
+    a host that refuses is let through by itself from its next connection on, unless something from it was decrypted.
+
+    hosts      let these through: "api.example.com", "*.example.com", or "*" for everything
+    decrypt    read these again (undoes the above, and starts counting refusals afresh)
+    automatic  false: only what you name is let through. true: back to the default
+
+    With nothing but the phone it only reports. Needs a running capture. What's let through can't be read, changed by
+    alter_replies or checked, so name as few hosts as get the app working: start from the refused ones, relaunch the app
+    after a change (stop_app, launch_app), and look at the screen. "*" is good for finding out whether the lab is what stops the
+    app: if it still fails with that, the cause is something else. A refusal is evidence of pinning, and stays recorded."""
+    phone(phone_name)
+    folder = active_run(phone_name)
+    if not folder:
+        raise LabError("start a capture first")
+    w = pass_want(folder)
+    if hosts is not None or decrypt is not None or automatic is not None:
+        if json.loads((folder / "meta.json").read_text()).get("untrusted"):
+            raise LabError("this capture uses an untrusted certificate, to see what refuses it. Nothing is let through")
+        add, back = pass_hosts(hosts or []), pass_hosts(decrypt or [])
+        both = set(add) & set(back)
+        if both:
+            raise LabError(f"{sorted(both)[0]} is in both lists")
+        w["hosts"] = sorted((set(w.get("hosts", [])) - set(back) | set(add)) - ({"*"} if back == ["*"] else set()))
+        # "*" is everything, unless this same call makes exceptions
+        w["decrypt"] = sorted(set(back) | (set() if "*" in add else set(w.get("decrypt", [])) - set(add)))
+        if back == ["*"]:
+            w["hosts"] = []
+        if automatic is not None:
+            w["auto"] = automatic
+            if automatic:
+                w["decrypt"] = [h for h in w["decrypt"] if h in back]
+        tmp = folder / "pass.tmp"
+        tmp.write_text(json.dumps(w))
+        tmp.replace(folder / "pass.json")
+    seen = refusals(pass_state(folder))
+    ask = w.get("hosts", [])
+    return {"automatic": w.get("auto", True), "asked_for": ask, "kept_decrypted": w.get("decrypt", []),
+            "connections": seen[:60], "note": "Relaunch the app for this to take effect: connections that are already open stay as they are." if hosts or decrypt else
+            "" if seen else "Nothing has refused the lab's certificate so far."}
+
+
 @mcp.tool()
 def start_capture(phone_name: str, label: str, app_id: str | None = None, record_screen: bool = False, untrusted: bool = False) -> str:
     """Start recording a phone's traffic (decrypted HTTP(S), HAR, and an on-phone PCAP where supported),
     and its screen as video with record_screen. Returns the run folder. With untrusted the proxy uses a
-    certificate the phone doesn't trust: anything that still decrypts comes from an app that doesn't check."""
+    certificate the phone doesn't trust: anything that still decrypts comes from an app that doesn't check.
+    Otherwise, a host that refuses the lab's certificate is let through unread after that, so the app keeps working
+    (see pass_through)."""
     p = phone(phone_name)
     if not LABEL.match(label):
         raise LabError("label: 1-40 letters, digits, '.', '_' or '-'")
@@ -686,8 +839,18 @@ def start_capture(phone_name: str, label: str, app_id: str | None = None, record
     r = run(args, timeout=300)  # may have to wait for the phone to join the lab Wi-Fi
     folder = r.stdout.strip().splitlines()[-1]
     note = ""
+    meta = Path(folder) / "meta.json"
+    if meta.exists():
+        m = json.loads(meta.read_text())
+        m["untrusted"] = untrusted
+        if p["type"] == "android" and not untrusted:
+            m["lab_certificate"] = lab_certificate(p)
+            if m["lab_certificate"] == "other":
+                note += (" Note: the phone's system store has a different certificate under the lab's name, so apps will refuse the lab's. "
+                         "Install the lab's certificate again (lab-setup, Certificate) and restart the phone.")
+        meta.write_text(json.dumps(m, indent=2))
     if p["type"] == "ios" and p.get("capture_mode") != "ap":
-        note = " The person must switch the iPhone's WireGuard tunnel ON now."
+        note += " The person must switch the iPhone's WireGuard tunnel ON now."
     for line in r.stderr.splitlines():
         if "warning: " in line:
             note += " Note: " + line.split("warning: ", 1)[1] + "."
@@ -831,6 +994,12 @@ def android_checks(p: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
         else:
             add("mobile_data", "Mobile data off", num("data") in (0, None), "on" if num("data") else "off",
                 how="Turn it off in the phone's network settings.")
+    where = lab_certificate(p)
+    add("lab_ca", "Lab certificate in the system store", {"system": True, "other": False}.get(where),
+        {"system": "yes", "other": "a different one", "user": "no, so most apps refuse it"}.get(where, "couldn't tell"), fix=False,
+        how="The phone still has a certificate from an earlier setup. Remove it in the phone's settings (Trusted credentials > User), "
+            "install the lab's again with lab-setup, and restart the phone." if where == "other" else
+            "Without it, apps refuse the lab's certificate and their traffic is let through unread. It needs a rooted phone: see docs/phone-setup.md.")
     # What phonectl does to park a phone: not a fault
     return out, num("air") == 1 and not stay
 
@@ -1816,7 +1985,10 @@ def alter_replies(phone_name: str, app_id: str, changes: list[Change], from_run:
         out.append(one)
     r["changes"] = out
     save_rules(folder, r)
-    return {"active": [{k: x[k] for k in ("kind", "host", "path", "key", "from", "match_hash") if x.get(k) not in (None, "")} for x in out]}
+    asked, state = pass_want(folder), pass_state(folder).get("hosts", {})
+    unread = sorted({h for h in {c.host.lower().strip().split(":")[0] for c in changes} if state.get(h, {}).get("passing") or passthrough.covers(asked.get("hosts"), h)})
+    return {**({"cannot_change": unread, "why": "these refused the lab's certificate and are let through unread, so their replies can't be changed"} if unread else {}),
+            "active": [{k: x[k] for k in ("kind", "host", "path", "key", "from", "match_hash") if x.get(k) not in (None, "")} for x in out]}
 
 
 @mcp.tool()

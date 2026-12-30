@@ -26,6 +26,8 @@
 # Usage:
 #   capturectl start <phone> [label] [--app <package-or-bundle-id>] [--record] [--untrusted]
 #                                     --untrusted: with a certificate no phone trusts
+#   Connections that refuse the lab's certificate are recorded, then let through unread so
+#   the app keeps working (mcp/passthrough.py). CAPTURECTL_PASS=off turns that off
 #   capturectl stop  <phone|all>
 #   capturectl status
 #   capturectl list
@@ -200,7 +202,10 @@ cmd_start() {
   ((!untrusted)) || mode_args+=(--set "confdir=$HOME/.mitmproxy-untrusted")
   # Changes nothing unless a test asks for it (lab-mcp's alter_replies)
   [[ -r /opt/lab-mcp/alter.py ]] && mode_args+=(-s /opt/lab-mcp/alter.py)
-  LAB_RUN_DIR="$dir" SSLKEYLOGFILE="$dir/sslkeys.log" spawn "$dir/mitmdump.pid" \
+  local pass=${CAPTURECTL_PASS:-auto}
+  ((!untrusted)) || pass=off
+  [[ -r /opt/lab-mcp/passthrough.py ]] && mode_args+=(-s /opt/lab-mcp/passthrough.py)
+  LAB_PASS="$pass" LAB_RUN_DIR="$dir" SSLKEYLOGFILE="$dir/sslkeys.log" spawn "$dir/mitmdump.pid" \
     mitmdump "${mode_args[@]}" \
       -w "$dir/flows.mitm" --set "hardump=$dir/traffic.har" \
       --set termlog_verbosity=warn >"$dir/mitmdump.log" 2>&1

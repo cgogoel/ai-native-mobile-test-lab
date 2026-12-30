@@ -43,6 +43,13 @@ Commit your changes.
 **`/tmp/<file>: Permission denied` as the lab user.** Another user owns a file
 of that name in `/tmp`. Use `mktemp`.
 
+**An app doesn't load, or shows empty screens, while a capture runs.** It may be refusing the lab's certificate. Close it
+and open it again: hosts that refuse are let through unread from their next connection on. If it still fails, press
+**Connections** in the running test and turn on **Let everything through**, then restart the app. If that works, the lab was
+the cause: turn it off again and let through only the hosts the app needs. If it doesn't, look elsewhere (sign-in, region,
+root detection). If *every* app refuses on a rooted phone, check **Lab certificate in the system store** in the phone's settings
+on the Status page.
+
 **`capturectl start` says the port is busy.** mitmweb is still running.
 
 **The iPhone has no internet.** Its WireGuard tunnel is on but nothing is

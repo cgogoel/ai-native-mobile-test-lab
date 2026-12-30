@@ -9,6 +9,8 @@ public struct BoxFeatures: Equatable, Sendable {
     public var trace = false
     /// Stops dangerous calls while an app is watched, and can plant made-up personal data.
     public var guarded = false
+    /// Lets connections that refuse the lab's certificate through unread, so the app keeps working.
+    public var passing = false
     /// Can read an app file that isn't installed.
     public var appFiles = false
     public init(probe: Bool = false, recording: Bool = false, settings: Bool = false, uninstall: Bool = false, facts: Bool = false, redirect: Bool = false, handoffs: Bool = false, alter: Bool = false, trace: Bool = false, guarded: Bool = false) {
@@ -22,6 +24,7 @@ public struct BoxFeatures: Equatable, Sendable {
         facts = tools.contains { $0.name == "app_facts" }
         redirect = tools.contains { $0.name == "probe_redirect" }
         guarded = tools.contains { $0.name == "plant_entries" }
+        passing = tools.contains { $0.name == "pass_through" }
         appFiles = tools.contains { $0.name == "app_file_overview" }
         trace = tools.contains { $0.name == "start_trace" }
         alter = tools.contains { $0.name == "alter_replies" }

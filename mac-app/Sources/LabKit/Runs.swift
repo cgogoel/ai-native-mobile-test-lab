@@ -85,6 +85,38 @@ public struct RunSetup: Codable, Equatable, Sendable {
     public init() {}
 }
 
+/// A server the phone wouldn't talk to with the lab in between, and what was done about it.
+public struct Refusal: Equatable, Identifiable, Sendable {
+    public var host = "", how = "", refused = 0, letThrough = 0, decrypted = 0, background = false
+    /// Whether the app went on once it had the server's own certificate. nil when that wasn't recorded.
+    public var worked: Bool?
+    public var id: String { host }
+    var aboutCertificate: Bool { refused > 0 && (how == "refused the certificate" || how == "closed after seeing the certificate") }
+    public static func list(_ j: JSONValue?) -> [Refusal] {
+        (j?.array ?? []).compactMap { x in
+            guard let h = x["host"]?.string else { return nil }
+            return Refusal(host: h.lowercased(), how: x["how"]?.string ?? "", refused: x["refused"]?.int ?? 0, letThrough: x["let_through"]?.int ?? 0,
+                           decrypted: x["decrypted"]?.int ?? 0, background: x["background"]?.bool ?? false, worked: x["worked"]?.bool)
+        }
+    }
+    public var status: String {
+        letThrough > 0 ? "Let through, not read" : decrypted > 0 ? "Refused at times, read at others" : "Refused \(refused == 1 ? "once" : "\(refused) times")"
+    }
+}
+/// What the box is doing with connections that refuse its certificate, during a capture.
+public struct Passing: Equatable, Sendable {
+    public var automatic = true, asked: [String] = [], kept: [String] = [], connections: [Refusal] = []
+    public init(_ j: JSONValue?) {
+        automatic = j?["automatic"]?.bool ?? true
+        asked = (j?["asked_for"]?.array ?? []).compactMap(\.string); kept = (j?["kept_decrypted"]?.array ?? []).compactMap(\.string)
+        connections = Refusal.list(j?["connections"])
+    }
+    public var everything: Bool { asked.contains("*") }
+    public func isPassed(_ h: String) -> Bool {
+        !kept.contains(h) && (everything || asked.contains(h) || connections.contains { $0.host == h && $0.letThrough > 0 })
+    }
+}
+
 /// Decides outcomes from the capture itself, not from what a model says happened.
 public enum Judge {
     /// Strongest first, so the few that showed something aren't lost among the rest.
@@ -148,13 +180,16 @@ public enum Judge {
         if HandOffs.checks.contains(check) { return HandOffs.judge(f, a, android: android) }
         if check.androidOnly { return android ? Probes.judge(f, a) : out(.notTested, "This check needs an Android phone.") }
         let hosts = Set(((a["hosts"]?.array ?? []) + (a["background_hosts"]?.array ?? [])).compactMap { $0["host"]?.string?.lowercased() })
-        let failed = Set((a["tls_failures"]?["client"]?.array ?? []).compactMap { $0.array?.first?.string?.lowercased() })
+        let refusals = Refusal.list(a["refusals"])
+        let failed = Set((a["tls_failures"]?["client"]?.array ?? []).compactMap { $0.array?.first?.string?.lowercased() } + refusals.filter(\.aboutCertificate).map(\.host))
         let plain = (a["plain_http"]?["examples"]?.array ?? []).compactMap(\.string)
         // Newer boxes list every host. Older ones give a few example addresses.
         let everyPlain = a["plain_http"]?["hosts"]?.object
         let plainHosts = everyPlain.map { Set($0.keys.map { $0.lowercased() }) } ?? Set(plain.map { String($0.split(separator: "/").first ?? "").lowercased() })
         let listed = (a["hosts"]?.array?.count ?? 0) + (a["background_hosts"]?.array?.count ?? 0)
-        let unseen = (a["hosts_total"]?.int ?? 0) > listed
+        let unread = f.hosts.filter { h in refusals.contains { $0.letThrough > 0 && ($0.host == h || $0.host.hasSuffix("." + h)) } }
+        let unseen = !unread.isEmpty ? "The phone connected to \(unread.joined(separator: ", ")), but it refused the lab's certificate, so what was sent there couldn't be read."
+            : (a["hosts_total"]?.int ?? 0) > listed
             ? "\(f.hosts.joined(separator: ", ")) isn't among the busiest hosts of this run. Check traffic.har for it."
             : "The app never contacted \(f.hosts.joined(separator: ", ")) during this run."
         func match(_ s: Set<String>) -> [String] { f.hosts.filter { h in s.contains { $0 == h || $0.hasSuffix("." + h) } } }
@@ -188,6 +223,18 @@ public enum Judge {
             if !refused.isEmpty {
                 let what = "The lab's certificate was refused for \(refused.joined(separator: ", "))"
                 if !open.isEmpty { return out(.inconclusive, what + ", but some of its traffic decrypted too.", ["mitmdump.log", "traffic.har"]) }
+                if android {
+                    let mine = refusals.filter { r in refused.contains { r.host == $0 || r.host.hasSuffix("." + $0) } }
+                    switch a["meta"]?["lab_certificate"]?.string {
+                    case "system" where mine.contains(where: { $0.worked == true }):
+                        return out(.notReproduced, what + ", which this phone trusts, and then accepted for the server's own. That's what pinning does.", ["mitmdump.log", "device.pcap"])
+                    case "system" where mine.contains(where: { $0.how == "refused the certificate" }):
+                        return out(.notReproduced, what + ", although this phone trusts it. That's what pinning does. No later connection with the server's own certificate was seen.", ["mitmdump.log"])
+                    case "system": return out(.inconclusive, what + ", although this phone trusts it. It only hung up, without saying why, so it could be something else than pinning.", ["mitmdump.log"])
+                    case "other": return out(.inconclusive, what + ", but the phone has a different one under the lab's name, from an earlier setup. Install the lab's certificate again, then repeat the test.", ["mitmdump.log"])
+                    default: break
+                    }
+                }
                 if android { return out(.inconclusive, what + ". That's either pinning or an app that ignores added certificates, which is the default on Android.", ["mitmdump.log"]) }
                 return out(.notReproduced, what + ", which is what pinning does.", ["mitmdump.log"])
             }

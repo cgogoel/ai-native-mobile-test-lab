@@ -172,7 +172,7 @@ accounts, and watch the run.
 | Check | Works now | What the box still needs |
 |---|---|---|
 | Unencrypted traffic | Yes | |
-| Missing certificate pinning | Yes, but on Android it can't show that pinning works: apps there ignore added certificates by default, which looks the same, so that comes out inconclusive | The lab certificate in the rooted phone's system store |
+| Missing certificate pinning | Yes. On Android, showing that pinning *works* needs a rooted phone with the lab's certificate in the system store. Without that, apps refuse it anyway, so it comes out inconclusive | |
 | Accepts an invalid certificate | Before the real test, starts the app for 40 seconds with a certificate no phone trusts, and lists what still connects | Code that only runs later in the app |
 | Exposed component (IPC) | Android. Receivers are only listed, because sending to one can change the app's data: ask for it in the prompt | |
 | Deep link handling | Android. Shows that another app can open the link, with a screenshot for a person to judge | |
@@ -197,6 +197,30 @@ accounts, and watch the run.
 The Android checks marked above, and screen recording, need the lab software from
 December 22, 2026 or later, and App settings, Intent redirect and Hard-coded secret from December 28. Run `bootstrap.sh` on the box again to get it. The app checks what the
 box supports and says so if something's missing.
+
+## Apps that refuse the lab's certificate
+
+An app that pins its certificates won't talk to a server with the lab in between, so it may not load, or show empty
+screens. What the lab does about that:
+
+1. The refusal is recorded. It's the evidence for certificate pinning.
+2. From the next connection on, that one host is let through encrypted, exactly as the app and the server send it.
+   Everything else is still read. A host counts as refusing after one clear refusal, or two silent hang-ups.
+3. Test Lab starts the app once more, so it begins with working connections.
+
+A host that was read at any point in the capture is never let through by itself, because something on the phone does
+accept the certificate there. You can still choose it.
+
+While a test runs, **Connections** at the top lists what refused, and lets you change it: let one host through, read it
+again, or let everything through. That last one answers whether the lab is why an app fails: if it still doesn't work,
+the cause is something else. Models have the same choice through `pass_through`.
+
+- What's let through can't be read, changed or checked. The analysis says which hosts those were (`refusals`), and
+  from the size of the packets whether the app went on to use them (`worked`).
+- When testing with a certificate no phone trusts, nothing is let through, since what refuses it is the question.
+- On Android, most apps only accept the lab's certificate if it's in the *system* store of a rooted phone. The phone's
+  settings on the Status page say whether it is.
+- From a terminal: `CAPTURECTL_PASS=off capturectl start ...` turns this off.
 
 ## What watching the app means
 
