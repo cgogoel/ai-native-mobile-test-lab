@@ -416,16 +416,21 @@ struct Settings: Codable {
         catch { message = "\(p.name): \(error.localizedDescription)" }
     }
     /// Returns the ids that weren't there before, so the new app can be chosen for you.
-    public func install(_ file: URL, on p: Phone) async -> [String] {
-        guard let transport else { return [] }
-        busy[p.name] = "Installing \(file.lastPathComponent)…"; defer { busy[p.name] = nil }
+    /// Several files are the APKs of one split app.
+    public func install(_ files: [URL], on p: Phone) async -> [String] {
+        guard let transport, let first = files.first else { return [] }
+        busy[p.name] = files.count == 1 ? "Installing \(first.lastPathComponent)…" : "Installing \(files.count) files…"; defer { busy[p.name] = nil }
         do {
+            let (file, temporary) = try await offMain { Result { try AppSource.bundle(files, for: p) } }.get()
+            defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
             let command = try AppSource.installCommand(file, p)
             let before = Set(await apps(on: p))
             let r = await transport.send(file, to: command, as: .lab)
             // adb reports some failures on standard output
             let said = (r.error + "\n" + r.text).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard r.ok, !said.contains("Failure [") else { throw LabError(said.isEmpty ? "The install failed." : String(said.suffix(300))) }
+            guard r.ok, !said.contains("Failure [") else { throw LabError(AppSource.explain(said)) }
+            let notes = said.components(separatedBy: "\n").filter { $0.hasPrefix("NOTE: ") }.map { $0.dropFirst(6) }
+            if !notes.isEmpty { message = "The app is installed, but " + notes.joined(separator: ", and ") + "." }
             return await apps(on: p).filter { !before.contains($0) }
         } catch { message = "\(p.name): \(error.localizedDescription)"; return [] }
     }

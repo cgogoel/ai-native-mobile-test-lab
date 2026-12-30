@@ -82,7 +82,8 @@ finish steps 6 and 7, even if the test fails or you are interrupted:
 ## Driving the phones directly
 
 Android (`adb -s <serial> ...`; serial from `phonectl serial <phone>`):
-- Install: `adb install -r app.apk` (the owner supplies APKs)
+- Install: `adb install -r app.apk` (the owner supplies APKs). A split app, as .xapk, .apks or .apkm:
+  `python3 -I /opt/lab-mcp/splits.py <serial> <file>`, which picks the parts this phone needs
 - Launch: `adb shell monkey -p <package> -c android.intent.category.LAUNCHER 1`
 - Stop / clear: `adb shell am force-stop <package>`, `adb shell pm clear <package>`
   (only for the app under test)

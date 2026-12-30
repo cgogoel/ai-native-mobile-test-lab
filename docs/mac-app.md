@@ -95,6 +95,23 @@ Runs are kept in `~/Library/Application Support/TestLab/Runs`, one folder each, 
 capture files, scanner reports, summary and the full session.
 
 
+### Split apps
+
+Many Android apps come as several APKs: a base, and parts for one processor, screen density, language or feature.
+**Install File…** takes them in two ways:
+
+- One `.xapk`, `.apks` or `.apkm` file
+- All the app's `.apk` files, chosen together
+
+The box asks the phone what it is, and installs the base, the part for its processor, the closest screen density, and
+all languages and features. If a file holds builds for several Android versions, it picks the newest one the phone can use.
+What a part is for comes from its manifest, not its file name.
+
+- Expansion files (`.obb`) in an `.xapk` are copied too. The copy the box keeps for **Uninstall the app afterwards** doesn't
+  include them, so for such an app, install the file again instead.
+- The parts have to be complete and signed by the same maker, or Android refuses them.
+- Old `.apkm` files are encrypted and can't be read.
+
 ## Skills
 
 The **Skills** page keeps instructions you use again and again. Import a `SKILL.md`, a skill folder, or a `.skill`
@@ -250,7 +267,7 @@ review, then `bootstrap.sh` again.
 | Feature | Today | Needed |
 |---|---|---|
 | Smooth live view | About one picture a second | A scrcpy stream for Android, WebDriverAgent's video stream for iPhone |
-| Installing from a file | One APK, or an IPA signed for that iPhone | Split APKs (`.apks`, `.xapk`) |
+| Installing from a file | An APK, a [split app](#split-apps), or an IPA signed for that iPhone | App bundles (`.aab`): export APKs from one first |
 | Installing from a store | Opens the page; you tap Install | No dependable automatic way. The phone needs a store account. App Store files are encrypted, so findings about code need your own build |
 | Telling an app's traffic from the phone's | By host name | Per-app attribution, on rooted phones |
 | Mac asleep, or app closed, during a run | The app keeps the Mac from idling to sleep, and with a local model a dropped connection is picked up again. Closing the lid or the app leaves the capture running until stopped | A job runner on the box that finishes the run, and a time limit |

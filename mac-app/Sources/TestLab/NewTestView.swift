@@ -102,6 +102,9 @@ struct TestSettings: View {
                     Button("Install File…") { installing = true }
                     if busy { ProgressView().controlSize(.small) }
                 }.disabled(phone == nil || busy)
+                if phone?.isAndroid == true {
+                    Text("For a split app, choose its .xapk, .apks or .apkm file, or all its .apk files together.").font(.callout).foregroundStyle(.secondary)
+                }
                 if let b = model.busy[model.draft.phone] { Text(b).font(.callout).foregroundStyle(.secondary) }
                 TextField("Store link", text: $storeLink, prompt: Text("Google Play or App Store"))
                 Button("Open Store on Phone") {
@@ -132,11 +135,11 @@ struct TestSettings: View {
         }
         .formStyle(.grouped)
         .onChange(of: model.draft.phone) { apps = [] }
-        .fileImporter(isPresented: $installing, allowedContentTypes: [.data]) { r in
-            guard case .success(let url) = r, let p = phone else { return }
+        .fileImporter(isPresented: $installing, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in
+            guard case .success(let urls) = r, let p = phone else { return }
             Task {
-                let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-                let new = await model.install(url, on: p)
+                let open = urls.filter { $0.startAccessingSecurityScopedResource() }; defer { open.forEach { $0.stopAccessingSecurityScopedResource() } }
+                let new = await model.install(urls, on: p)
                 if let id = new.first { model.draft.app = id }
                 apps = await model.apps(on: p)
             }

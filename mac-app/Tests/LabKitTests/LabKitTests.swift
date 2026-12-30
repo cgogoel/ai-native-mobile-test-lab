@@ -723,7 +723,7 @@ final class LabKitTests: XCTestCase {
         XCTAssertNotNil(AppSource.store(" https://apps.apple.com/us/app/x/id123 "))
         for s in ["https://play.google.com.evil.com/?id=a.b", "http://play.google.com/store?id=a.b", "https://apps.apple.com@evil.com/", "https://play.google.com/store/apps/details?id=a;b", "x"] { XCTAssertNil(AppSource.store(s), s) }
         let p = Phone(mcp: JSONValue.parse(#"{"name":"r","type":"android","serial":"S1"}"#)!)!
-        for f in ["a.aab", "a.xapk", "a.ipa", "a"] { XCTAssertThrowsError(try AppSource.installCommand(URL(fileURLWithPath: "/tmp/" + f), p)) }
+        for f in ["a.aab", "a.zip", "a.ipa", "a"] { XCTAssertThrowsError(try AppSource.installCommand(URL(fileURLWithPath: "/tmp/" + f), p)) }
         // Run the real command with a stand-in adb: the file arrives whole and the copy is removed
         let dir = temp(); try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let apk = dir.appendingPathComponent("a b.apk"); let bytes = Data((0..<300_000).map { UInt8($0 % 251) }); try bytes.write(to: apk)
@@ -733,6 +733,28 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("got")), bytes)
         let used = try String(contentsOf: dir.appendingPathComponent("path"), encoding: .utf8).trimmingCharacters(in: .newlines)
         XCTAssertFalse(FileManager.default.fileExists(atPath: used))
+    }
+    func testSplitAppsGoTogether() async throws {
+        let p = Phone(mcp: JSONValue.parse(#"{"name":"r","type":"android","serial":"S1"}"#)!)!, i = Phone(mcp: JSONValue.parse(#"{"name":"i","type":"ios","serial":"U1"}"#)!)!
+        let dir = temp(); try FileManager.default.createDirectory(at: dir.appendingPathComponent("home/lab"), withIntermediateDirectories: true)
+        let sizes = [0, 1, 511, 512, 513, 1_300_000]
+        let files = try sizes.enumerated().map { n, s in let u = dir.appendingPathComponent("split \(n) é.apk"); try Data((0..<s).map { UInt8(($0 + n) % 251) }).write(to: u); return u }
+        let one = try AppSource.bundle([files[0]], for: p); XCTAssertEqual(one.file, files[0]); XCTAssertNil(one.temporary)
+        XCTAssertThrowsError(try AppSource.bundle([files[0], dir.appendingPathComponent("b.xapk")], for: p)); XCTAssertThrowsError(try AppSource.bundle(files, for: i)); XCTAssertThrowsError(try AppSource.bundle([], for: p))
+        let b = try AppSource.bundle(files, for: p); XCTAssertEqual(b.file, b.temporary)
+        // The system's own tar reads it back whole
+        let out = dir.appendingPathComponent("out"); try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let r = await runProcess("/usr/bin/env", ["tar", "xf", b.file.path, "-C", out.path]); XCTAssertEqual(r.status, 0, r.error)
+        for (n, f) in files.enumerated() { XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("00\(n).apk")), try Data(contentsOf: f)) }
+        try FileManager.default.removeItem(at: b.file)
+        for t in ["xapk", "apks", "APKM"] {
+            let c = try AppSource.installCommand(dir.appendingPathComponent("a." + t), p); XCTAssertTrue(c.contains("splits.py 'S1'") || c.contains("splits.py S1"), c)
+            XCTAssertThrowsError(try AppSource.installCommand(dir.appendingPathComponent("a." + t), i))
+        }
+        // A box without the installer says what to do
+        let old = await runProcess("/bin/bash", ["-c", "HOME='\(dir.path)/home'; " + (try AppSource.installCommand(dir.appendingPathComponent("a.xapk"), p))], inputFile: files[5])
+        if !FileManager.default.fileExists(atPath: "/opt/lab-mcp/splits.py") { XCTAssertEqual(old.status, 3); XCTAssertTrue(old.error.contains("Update the box")) }
+        XCTAssertTrue(AppSource.explain("adb: failed: Failure [INSTALL_FAILED_MISSING_SPLIT: x]").contains("one part"))
     }
     func testTriageIsBounded() {
         let t = IssueType.group([Finding(id: "a", title: "A", detail: "", severity: .low, source: "s"), Finding(id: "b", title: "B", detail: "", severity: .low, source: "s")])

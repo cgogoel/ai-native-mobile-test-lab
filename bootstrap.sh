@@ -254,7 +254,7 @@ fi
 
 step "Lab MCP server"
 sudo install -d -m 755 /opt/lab-mcp
-sudo install -m 644 "$REPO/mcp/server.py" "$REPO/mcp/appfacts.py" "$REPO/mcp/appcode.py" "$REPO/mcp/handoffs.py" "$REPO/mcp/alter.py" "$REPO/mcp/observe.py" "$REPO/mcp/trace.js" "$REPO/mcp/native.js" /opt/lab-mcp/
+sudo install -m 644 "$REPO/mcp/server.py" "$REPO/mcp/appfacts.py" "$REPO/mcp/appcode.py" "$REPO/mcp/handoffs.py" "$REPO/mcp/alter.py" "$REPO/mcp/observe.py" "$REPO/mcp/splits.py" "$REPO/mcp/trace.js" "$REPO/mcp/native.js" /opt/lab-mcp/
 [[ -x /opt/lab-mcp/venv/bin/python ]] || sudo python3 -m venv /opt/lab-mcp/venv
 sudo /opt/lab-mcp/venv/bin/pip install -q --upgrade pip
 sudo /opt/lab-mcp/venv/bin/pip install -q -r "$REPO/mcp/requirements.txt"

@@ -223,6 +223,7 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
 | `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
 | `scripts/setup-wifi-ap.sh`, `scripts/lab-ap-ctl` | Isolated Wi-Fi access point for the phones, and the root helper captures use |
+| `mcp/splits.py` | Installs a split Android app, with the parts that phone needs |
 | `mcp/appfacts.py`, `appcode.py`, `handoffs.py`, `observe.py`, `alter.py`, `trace.js` | Reading an app's files and code, working out hand-offs from a recording, finding private data, changing replies, and watching an app run |
 | `probe/`, `scripts/build-probe` | The Android probe app, built on the box from source. See [docs/mac-app.md](docs/mac-app.md#the-probe-app) |
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
