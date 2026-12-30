@@ -543,7 +543,7 @@ enum PathChecks {
 enum HandOffs {
     static let checks: Set<Check> = [.codeDownload, .codeLoaded, .httpAddress, .rawSocket, .bridge, .testDocument]
     /// Checks that only need a recording.
-    static let passive: Set<Check> = [.codeDownload, .codeLoaded, .httpAddress, .rawSocket, .cleartext, .notPinned]
+    static let passive: Set<Check> = [.codeDownload, .codeLoaded, .httpAddress, .rawSocket, .cleartext, .notPinned, .weakCrypto]
     static func judge(_ f: Finding, _ a: JSONValue, android: Bool) -> Outcome {
         func out(_ v: Verdict, _ why: String, _ files: [String] = []) -> Outcome { Outcome(finding: f, verdict: v, reason: why, evidence: files) }
         func mine(_ h: String?) -> Bool {
@@ -552,7 +552,8 @@ enum HandOffs {
         }
         let har = ["traffic.har"], anyHost = f.hosts.isEmpty
         // One server can hand out several files. If the finding names its file, another one says nothing about it.
-        let names = Set(AttackMap.all(#"/([\w.-]+\.(?:zip|jar|apk|dex|so|js|json))\b"#, (f.code ?? "") + " " + f.detail, group: 1).map { $0.lowercased() })
+        // A name cut short, as in cdn.example.com/...jar, names no file.
+        let names = Set(AttackMap.all(#"/([\w.-]+\.(?:zip|jar|apk|dex|so|js|json))\b"#, (f.code ?? "") + " " + f.detail, group: 1).map { $0.lowercased() }.filter { !$0.contains("..") })
         func theFile(_ place: String?) -> Bool {
             guard let p = place?.lowercased(), mine(p.split(separator: "/").first.map(String.init)) else { return false }
             return names.isEmpty || names.contains(p.split(separator: "/").last.map(String.init) ?? "")
@@ -581,7 +582,8 @@ enum HandOffs {
                 return to.isEmpty ? out(.inconclusive, "The lab served a changed \(s["place"]?.string ?? "file"). An iPhone doesn't show whether the app used it.", ["altered.jsonl"])
                     : out(.partial, "The lab served a changed \(s["place"]?.string ?? "file"), and the app then reported that version to \(to.joined(separator: ", ")). So it was accepted. That it also ran can't be seen on an iPhone.", ["altered.jsonl", "traffic.har"])
             }
-            guard let files = a["loaded_code"]?.array else { return out(.inconclusive, "What the app had loaded wasn't read in this run. Choose this check in a test on the rooted phone.") }
+            // The lab watches the app with a library of its own
+            guard let files = a["loaded_code"]?.array?.filter({ $0["path"]?.string?.hasPrefix("/memfd:frida-agent") != true }) else { return out(.inconclusive, "What the app had loaded wasn't read in this run. Choose this check in a test on the rooted phone.") }
             // Served by the lab with other bytes: running that copy shows nothing stopped it
             let served = (a["altered"]?.array ?? []).filter { $0["kind"]?.string == "download" }, log = ["altered.jsonl"]
             if let s = served.first(where: { s in files.contains { $0["md5"]?.string == s["md5"]?.string } && (anyHost || theFile(s["place"]?.string)) }) {
@@ -590,7 +592,7 @@ enum HandOffs {
                 let seen = files.compactMap { $0["seen_in"]?.string }.unique + log
                 return s["signed"]?.bool == true ? out(.partial, how + " But the file carries a signature that this change doesn't break, so the app may still check it.", seen) : out(.validated, how + " So it doesn't check who made it.", seen)
             }
-            let refused = served.isEmpty ? "" : " The lab served a changed copy, and it wasn't among what the app ran. That can mean it was refused, or not used yet."
+            let refused = !served.contains { anyHost || theFile($0["place"]?.string) } ? "" : " The lab served a changed copy, and it wasn't among what the app ran. That can mean it was refused, or not used yet."
             func name(_ x: JSONValue) -> String { x["path"]?.string?.split(separator: "/").last.map(String.init) ?? "?" }
             let proof = files.compactMap { $0["seen_in"]?.string }.unique + har
             let down = files.filter { x in x["downloaded_from"]?.string.map { from in anyHost || theFile(from) } ?? false }
@@ -603,7 +605,12 @@ enum HandOffs {
                 }
                 return anyHost ? out(.partial, text + " The report names no host, so check that this is the code it means.", proof) : out(.validated, text, proof)
             }
-            if !files.isEmpty { return out(.partial, "The app was running code that didn't come with it: \(files.prefix(4).map(name).joined(separator: ", ")). It wasn't downloaded in this run\(anyHost ? "" : " from the hosts in the report"), so where it came from isn't shown.", proof) }
+            if !files.isEmpty {
+                let text = "The app was running code that didn't come with it: \(files.prefix(4).map(name).joined(separator: ", "))."
+                // Other code says nothing about the file this finding means
+                return anyHost ? out(.partial, text + " It wasn't downloaded in this run, so where it came from isn't shown.", proof)
+                    : out(.inconclusive, text + " None of it is what this finding is about." + refused, proof)
+            }
             return out(.inconclusive, "Only code that came with the app was running, also after a restart. The feature that loads more may not have been used.")
         case .bridge:
             let seen = (a["altered"]?.array ?? []), log = ["altered.jsonl"]

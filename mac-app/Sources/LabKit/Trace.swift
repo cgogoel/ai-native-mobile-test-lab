@@ -73,9 +73,12 @@ enum Watched {
         let watch = f.watch ?? guess(f), (kind, flag) = split(watch)
         let classes = Probes.classes(f).map(bare)
         let about = (f.locations + [f.detail]).joined(separator: " ")
+        let calledOut = Set(AttackMap.all(#"(?<![\w.$/])((?:[a-z]\w*\.){2,}[\w$.]+)"#, f.code ?? "", group: 1))
         func here(_ e: JSONValue) -> String? {
             if let m = e["module"]?.string { return about.contains(m) ? m : nil }
             return (e["at"]?.array ?? []).compactMap(\.string).first { at in
+                // An attack path report may give the calls themselves instead of a file
+                if f.source == AttackMap.source, calledOut.contains(at) { return true }
                 guard let dot = at.lastIndex(of: ".") else { return false }
                 let c = bare(String(at[..<dot]))
                 return classes.contains { $0 == c || $0.hasSuffix("." + c) }

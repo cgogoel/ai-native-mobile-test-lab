@@ -1787,6 +1787,9 @@ def alter_replies(phone_name: str, app_id: str, changes: list[Change], from_run:
                 raise LabError(f"no code was downloaded from {host} in {from_run}")
             for x in found[:10]:
                 b = next(b for b in (handoffs.body(e) for e in past if handoffs.place(e["request"]["url"]) == x["from"]) if hashlib.md5(b).hexdigest() == x["md5"])
+                # A copy the lab changed earlier isn't what the server sends, so the real file would never match it
+                if alter.NOTE in b:
+                    raise LabError(f"{from_run} recorded a copy the lab had already changed. Give an earlier run, in which nothing was changed")
                 new = alter.changed_file(b, x["from"])
                 if new:
                     out.append({"kind": "download", "from": x["from"], "named_by": (x["named_by"] or {}).get("from"), "match_hash": c.match_hash,

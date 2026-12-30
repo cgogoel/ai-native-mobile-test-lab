@@ -227,7 +227,7 @@ final class LabKitTests: XCTestCase {
         let all = DemoTransport.handoffs.line
         XCTAssertEqual(j(.codeDownload, ["cdn.ads.example.net"], all), .validated); XCTAssertEqual(j(.codeDownload, [], all), .partial); XCTAssertEqual(j(.codeDownload, ["other.example.com"], all), .inconclusive); XCTAssertEqual(j(.codeDownload, [], "{}"), .inconclusive)
         XCTAssertEqual(j(.codeLoaded, ["cdn.ads.example.net"], all), .validated); XCTAssertEqual(j(.codeLoaded, ["cdn.ads.example.net"], all, detail: "loaded without a signature check"), .partial)
-        XCTAssertEqual(j(.codeLoaded, ["other.example.com"], all), .partial); XCTAssertEqual(j(.codeLoaded, [], all), .partial); XCTAssertEqual(j(.codeLoaded, [], #"{"loaded_code":[]}"#), .inconclusive); XCTAssertEqual(j(.codeLoaded, [], "{}"), .inconclusive); XCTAssertEqual(j(.codeLoaded, [], all, android: false), .notTested)
+        XCTAssertEqual(j(.codeLoaded, ["other.example.com"], all), .inconclusive); XCTAssertEqual(j(.codeLoaded, [], all), .partial); XCTAssertEqual(j(.codeLoaded, [], #"{"loaded_code":[]}"#), .inconclusive); XCTAssertEqual(j(.codeLoaded, [], "{}"), .inconclusive); XCTAssertEqual(j(.codeLoaded, [], all, android: false), .notTested)
         XCTAssertEqual(j(.httpAddress, ["dns.shop.example.com"], all), .validated); XCTAssertEqual(j(.httpAddress, [], all.replacingOccurrences(of: #""also_in_dns":false"#, with: #""also_in_dns":true"#)), .partial); XCTAssertEqual(j(.httpAddress, ["a.example.org"], all), .inconclusive)
         XCTAssertEqual(j(.rawSocket, ["push.shop.example.com"], all), .validated); XCTAssertEqual(j(.rawSocket, ["push.shop.example.com"], all.replacingOccurrences(of: #""readable":true"#, with: #""readable":false"#)), .notReproduced); XCTAssertEqual(j(.rawSocket, ["x.example.org"], all), .partial)
         XCTAssertEqual(Judge.judge(Finding(id: "x", title: "", detail: "", severity: .low, source: "", check: .codeLoaded), analysis: .null, android: true).verdict, .notTested)
@@ -597,10 +597,17 @@ final class LabKitTests: XCTestCase {
         let served = #"{"kind":"download","place":"cdn.example.net/u.jar","md5":"aa","hash_updated":true,"signed":false}"#, ran = #","loaded_code":[{"path":"/d/u.jar","md5":"aa","seen_in":"l"}]"#
         XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "loaded without a signature check", hosts: ["cdn.example.net"]), .validated)
         XCTAssertEqual(j(.codeLoaded, served.replacingOccurrences(of: #""signed":false"#, with: #""signed":true"#), more: ran, hosts: ["cdn.example.net"]), .partial)
-        XCTAssertEqual(j(.codeLoaded, served, more: ran.replacingOccurrences(of: "aa", with: "bb"), hosts: ["cdn.example.net"]), .partial)
+        XCTAssertEqual(j(.codeLoaded, served, more: ran.replacingOccurrences(of: "aa", with: "bb"), hosts: ["cdn.example.net"]), .inconclusive)
         // Another file from the same server, or a finding that names no server, isn't proof
-        XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "GET https://cdn.example.net/other.jar", hosts: ["cdn.example.net"]), .partial); XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "GET https://cdn.example.net/u.jar", hosts: ["cdn.example.net"]), .validated)
+        XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "GET https://cdn.example.net/other.jar", hosts: ["cdn.example.net"]), .inconclusive)
+        // A report may cut the file's name short
+        XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "GET https://cdn.example.net/...jar", hosts: ["cdn.example.net"]), .validated)
+        XCTAssertEqual(j(.codeLoaded, served, more: ran, detail: "GET https://cdn.example.net/u.jar", hosts: ["cdn.example.net"]), .validated)
         XCTAssertEqual(j(.codeLoaded, served, more: ran), .partial)
+        // An attack path report gives the calls, not a file. Another class's key says nothing about it
+        func key(_ code: String) -> Verdict { Watched.judge(Finding(id: "x", title: "A constant key protects stored values", detail: "", severity: .low, source: AttackMap.source, locations: ["shop/util/AES.java:17"], check: .weakCrypto, code: code),
+            JSONValue.parse(#"{"trace":{"events":[{"kind":"cipher","flags":["text_key"],"at":["com.shop.utils.a.e","com.shop.utils.a.d"]}]}}"#)!, android: true).verdict }
+        XCTAssertEqual(key("stack: com.shop.utils.a.e < utils.a.d : SecretKeySpec"), .validated); XCTAssertEqual(key("stack: com.shop.utils.a.eb < x"), .inconclusive); XCTAssertEqual(key("stack: com.shop.utils.b.e < x"), .inconclusive)
         XCTAssertEqual(PathChecks.handOff("The API connection accepts a certificate the phone does not trust"), .weakTLS)
         // Models only get these tools when the test has them turned on
         XCTAssertTrue(AgentRunner.claudeCommand(system: "", useTools: true, maxTurns: 1).contains("mcp__lab__alter_replies"))
@@ -659,7 +666,7 @@ final class LabKitTests: XCTestCase {
         for x in m.pieces { print("PATHS   \(x.id) at \(x.node) [\(x.claim)] \(x.title) => \(x.finding.check?.rawValue ?? "none") \(x.finding.hosts.prefix(5))") }
         if let a = env["REAL_PATHS_ANALYSIS"], let j = JSONValue.parse(try Data(contentsOf: URL(fileURLWithPath: a))) {
             var r = RunRecord(kind: .capture, label: "", app: m.app, phone: "", driver: "", prompt: "")
-            r.outcomes = m.pieces.map(\.finding).filter { $0.check.map(HandOffs.passive.contains) ?? false }.map { Judge.judge($0, analysis: j, android: true, box: BoxFeatures(handoffs: true)) }
+            r.outcomes = m.pieces.map(\.finding).filter { $0.check.map(HandOffs.passive.contains) ?? false }.map { Judge.judge($0, analysis: j, android: true, box: BoxFeatures(handoffs: true, trace: true)) }
             for o in r.outcomes { print("PATHRUN \(o.finding.title.prefix(70)) => \(o.verdict.rawValue): \(o.reason.prefix(230))") }
             for c in PathState(m, runs: [r]).chains { print("PATHRUN \(c.chain.id): \(c.best?.summary ?? "") \(c.best?.nodes ?? [])") }
         }

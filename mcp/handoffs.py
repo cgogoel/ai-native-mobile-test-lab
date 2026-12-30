@@ -158,7 +158,7 @@ def loaded(maps: str) -> list[dict[str, str]]:
         mode, name = m[1], m[2].strip()
         got = _FROM.search(name)
         path = got[1] if got else name
-        if not path.startswith("/") or path.startswith(_SYSTEM) or path.endswith(" (deleted)") and not _LOADABLE.search(path[:-10]):
+        if not path.startswith("/") or path.startswith((*_SYSTEM, "/memfd:frida-agent")) or path.endswith(" (deleted)") and not _LOADABLE.search(path[:-10]):
             continue
         # A file that's only open for reading isn't code that runs, unless it's Android code, which is read and not executed directly
         native = bool(re.search(r"\.so(\.[\d.]+)?$", path.removesuffix(" (deleted)"), re.I))
