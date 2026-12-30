@@ -203,6 +203,15 @@ for t in frida-tools:frida objection:objection mitmproxy:mitmdump pymobiledevice
   fi
 done
 note "frida $(as_lab 'frida --version') (frida-server on the phone must be the same version)"
+# For looking inside your own iPhone builds without a jailbreak. It has to be the same version too
+FRIDA_V=$(as_lab 'frida --version' | tr -dc '0-9.')
+if ! as_lab "test \"\$(cat ~/.cache/frida/gadget-ios.version 2>/dev/null)\" = '$FRIDA_V' && test -s ~/.cache/frida/gadget-ios.dylib"; then
+  if as_lab "mkdir -p ~/.cache/frida && cd ~/.cache/frida && curl -fsSL -o gadget-ios.gz https://github.com/frida/frida/releases/download/$FRIDA_V/frida-gadget-$FRIDA_V-ios-universal.dylib.gz && gunzip -c gadget-ios.gz > gadget-ios.dylib && echo '$FRIDA_V' > gadget-ios.version"; then
+    note "Frida's iPhone helper downloaded"
+  else
+    note "couldn't get Frida's iPhone helper, so iPhone apps can't be watched from inside"
+  fi
+fi
 
 step "iOS developer tunnel (root service)"
 # A separate root-owned copy, so root never runs code the lab user can modify.
@@ -254,7 +263,7 @@ fi
 
 step "Lab MCP server"
 sudo install -d -m 755 /opt/lab-mcp
-sudo install -m 644 "$REPO/mcp/server.py" "$REPO/mcp/appfacts.py" "$REPO/mcp/appcode.py" "$REPO/mcp/handoffs.py" "$REPO/mcp/alter.py" "$REPO/mcp/observe.py" "$REPO/mcp/splits.py" "$REPO/mcp/passthrough.py" "$REPO/mcp/trace.js" "$REPO/mcp/native.js" /opt/lab-mcp/
+sudo install -m 644 "$REPO/mcp/server.py" "$REPO/mcp/appfacts.py" "$REPO/mcp/appcode.py" "$REPO/mcp/handoffs.py" "$REPO/mcp/alter.py" "$REPO/mcp/observe.py" "$REPO/mcp/splits.py" "$REPO/mcp/passthrough.py" "$REPO/mcp/owners.py" "$REPO/mcp/shield.py" "$REPO/mcp/trace.js" "$REPO/mcp/trace-ios.js" "$REPO/mcp/native.js" /opt/lab-mcp/
 [[ -x /opt/lab-mcp/venv/bin/python ]] || sudo python3 -m venv /opt/lab-mcp/venv
 sudo /opt/lab-mcp/venv/bin/pip install -q --upgrade pip
 sudo /opt/lab-mcp/venv/bin/pip install -q -r "$REPO/mcp/requirements.txt"

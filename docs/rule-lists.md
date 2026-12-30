@@ -31,7 +31,7 @@ A scanner's rule catalog may not be yours to publish. Keep your list out of this
 | `tool` | Only for this tool's findings. Leave it out if the ID is enough |
 | `check` | One of the names below, or `none` if there's nothing to test. A name this version doesn't know shows as "Not built yet" |
 | `fact` | With `appFact`: which one |
-| `watch` | With `trace`: the call to look for, such as `cipher:ecb`, `sql` or `file:external`. `mac-app/Sources/LabKit/Trace.swift` lists them. With `privateData`: the kind of data, such as `contact`, or `contact:http` when only unencrypted traffic counts |
+| `watch` | With `trace`: the call to look for, such as `cipher:ecb`, `sql` or `file:external`. Newer ones are `screen:not_secure`, `screen:recents`, `field:learned`, `field:autofill`, `biometric:no_key`, `biometric:new_prints`, `keychain:always` and `keychain:leaves_phone`. `mac-app/Sources/LabKit/Trace.swift` lists them all. With `privateData`: the kind of data, such as `contact`, or `contact:http` when only unencrypted traffic counts |
 | `limit` | With `oldOS`: the oldest version that's fine, as an Android API level or an iOS version |
 
 **Checks:** `cleartext`, `notPinned`, `weakTLS`, `exportedComponent`, `intentRedirect`, `deepLink`,

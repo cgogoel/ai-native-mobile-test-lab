@@ -58,6 +58,7 @@ struct NewTestView: View {
 
 struct TestSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var nav
     let phone: Phone?
     let driver: Driver?
     @State private var apps: [String] = []
@@ -80,7 +81,10 @@ struct TestSettings: View {
                     ForEach(model.drivers) { d in Text(name(d)).tag(UUID?.some(d.id)) }
                 }
                 if driver?.kind == .claude { ClaudePicker(use: model.draft.kind == .capture ? .capture : .validation); ClaudeNote(use: model.draft.kind == .capture ? .capture : .validation) }
-                if driver != nil, !model.skills.filter(\.forTests).isEmpty { SkillPicker(skill: $model.draft.skill, forPaths: false) }
+                // Always there, and says what's missing when it can't be used
+                SkillPicker(skill: $model.draft.skill, forPaths: false).disabled(driver == nil || model.skills.isEmpty)
+                if model.skills.isEmpty { HStack { Text("No skills yet.").font(.callout).foregroundStyle(.secondary); Button("Add on the Skills Page") { nav.page = .skills }.buttonStyle(.link).font(.callout) } }
+                else if driver == nil { Text("A skill guides a model. To use one, choose a model under \"Who uses the phone\".").font(.callout).foregroundStyle(.secondary) }
             }
             if model.draft.kind == .validation, let d = driver {
                 Section("Extra instructions") {
@@ -125,6 +129,10 @@ struct TestSettings: View {
                 if model.draft.alter {
                     Text("Replies to this phone can be changed, and the app can be handed crafted links and files. Only harmless markers are used, and requests to servers aren't changed. For apps you're allowed to test.").font(.callout).foregroundStyle(.secondary)
                 }
+                Toggle("Stop changes on servers", isOn: $model.draft.protect).disabled(!model.features.shield)
+                Text(!model.features.shield ? "Needs the newer lab software: update the box on the Status page." : model.draft.protect
+                     ? "Requests that would delete, buy, pay, sign up or change something never leave the box. The app sees an error instead."
+                     : "Whatever is pressed in the app really happens on its servers.").font(.callout).foregroundStyle(.secondary)
                 Toggle("Uninstall the app afterwards", isOn: $model.draft.uninstallAfter).disabled(model.draft.app.isEmpty || !model.features.uninstall)
                 if model.draft.uninstallAfter {
                     Text(phone?.isAndroid == false ? "Removes the app and its data. To run the test again, install the app again first."

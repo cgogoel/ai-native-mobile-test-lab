@@ -174,24 +174,26 @@ accounts, and watch the run.
 | Unencrypted traffic | Yes | |
 | Missing certificate pinning | Yes. On Android, showing that pinning *works* needs a rooted phone with the lab's certificate in the system store. Without that, apps refuse it anyway, so it comes out inconclusive | |
 | Accepts an invalid certificate | Before the real test, starts the app for 40 seconds with a certificate no phone trusts, and lists what still connects | Code that only runs later in the app |
-| Exposed component (IPC) | Android. Receivers are only listed, because sending to one can change the app's data: ask for it in the prompt | |
+| Exposed component (IPC) | Android. A receiver is only sent something when "Change replies and craft input" is on, the app is watched with its dangerous calls stopped, and the box has read the receiver's code and found nothing in it that changes data, contacts a server or can't be followed. Otherwise the result says why not | |
 | Deep link handling | Android. Shows that another app can open the link, with a screenshot for a person to judge | |
 | Sensitive data in storage | Rooted Android. Says which databases and settings files are plain, and which hold the phone's identifiers or the lab's text | |
 | Sensitive data in logs | Android. Looks for the phone's identifiers and the lab's text in what the app logged | |
 | App settings | Read from the installed app's own files: plain HTTP allowed, added certificates trusted, old OS versions, permissions, links, file sharing folders, touches while covered, private keys, manifest entries. On an iPhone, its Info.plist and entitlements | iPhone build flags and file searches need the .ipa, so install the app with Test Lab |
 | Intent redirect | Android. The probe hands the app's exposed screen an intent that points back at the probe | |
 | Hard-coded secret | Finds the value in the installed app's files. It never tries the value, so this is at most "partial" | On an iPhone, the .ipa |
-| Weak cryptography in use | Rooted Android, by watching the app run | |
+| Weak cryptography in use | By watching the app run: rooted Android, or an iPhone build signed for development | |
 | Private data leaving the app | Android. Looks for the phone's own identifiers, location and account name in the traffic, plain or hashed | Data an app encrypts itself |
-| Server contacted | Compares the address in the finding with the ones the phone connected to | Which app it was |
+| Server contacted | Compares the address in the finding with the ones the phone connected to, and on Android says which app it was | |
 | Keychain and file protection | iPhone, from the .ipa: which settings the app can use | Which items use them: that needs a jailbroken iPhone |
 | Seen while the app runs | Rooted Android. Watches cryptography, web pages, intents, files, databases, commands and code loading, and matches them to the flagged code. A LABTEST marker that gets there shows that outside data does | Native code, other than how it asks for memory |
+| Biometric sign-in | Whether a finger or face unlocks a key, or only gives the app a "yes" that can be faked on the phone, and whether a newly added finger works too. Rooted Android, or an iPhone build signed for development | |
+| Screens and text fields | Rooted Android: which screens can be captured or show in the app switcher, and which of them ask for something private. Which private-looking fields the keyboard learns from (iPhone too) or autofill gets | Fields built with Compose or in web pages |
 | Debuggable build, backup allowed | Android | |
 | Readable raw connection | Finds connections that aren't HTTP, and says whether what's sent on them can be read | |
 | Addresses from plain HTTP | Finds addresses that arrived unencrypted and that the phone then used, and says when an ordinary lookup gave the same one | |
 | Code named by a server's reply | Finds downloaded code, the earlier reply that gave its address, and whether that reply also gave the hash meant to protect it | |
 | Runs downloaded code | Rooted Android. Reads which files the app runs as code, restarts it, reads again, and matches them to the downloads | |
-| Page script reaching app functions | With "Change replies and craft input" on: a test page lists the functions it can see | A Frida script that records which pages get them |
+| Page script reaching app functions | With "Change replies and craft input" on: a test page lists the functions it can see. On a watched app, every page that gets them is listed by its address, so one that arrives over plain HTTP stands out | |
 | Script in an opened document | Android, with "Change replies and craft input" on: the probe hands over a harmless document: a web page, SVG, text, spreadsheet, Word or PDF file | Scripts a PDF viewer would run itself |
 
 The Android checks marked above, and screen recording, need the lab software from
@@ -221,6 +223,34 @@ the cause is something else. Models have the same choice through `pass_through`.
 - On Android, most apps only accept the lab's certificate if it's in the *system* store of a rooted phone. The phone's
   settings on the Status page say whether it is.
 - From a terminal: `CAPTURECTL_PASS=off capturectl start ...` turns this off.
+
+## Stopping changes on servers
+
+**Stop changes on servers** is on for every test unless you turn it off. The box looks at each request before it goes out. One
+that would delete, buy, pay, move money, cancel, sign up, change an account or publish something never leaves the box:
+the app gets an error instead. What was stopped is noted in the test and listed in the analysis (`blocked`), without its contents.
+
+It goes by the kind of request (`DELETE`), the words in its address (`/checkout`), and the names of GraphQL changes. So it can
+miss one with an unusual name, or stop a harmless one. Signing in and loading go on as usual, and so do the phone's own services.
+
+## Whose traffic it is
+
+A capture covers the whole phone. On Android the box also reads the phone's own list of open connections a few times a
+second, which says which app each belongs to. A verdict about a host then only counts the app under test: if another app
+opened the connection, the result names it and stays inconclusive. A download service, browser or Google Play services can
+be acting for the app, so that's worth a look. Very short connections can be missed, and count as unknown.
+
+## Watching an iPhone app
+
+iOS only lets something look inside an app that's **signed for development**, so this is for your own builds. No jailbreak is needed:
+
+1. Export the build with a development certificate (not App Store, TestFlight or ad hoc), and install it with **Install File…**.
+2. Turn on Developer Mode on the iPhone.
+3. Test it as usual. The box restarts the app with its watching script (`mcp/trace-ios.js`) when a finding needs it.
+
+It sees cryptography, the keychain, files, settings, databases, the clipboard, web pages and the functions they get, links to
+other apps, sign-in with a finger or face, and text fields the keyboard learns from. It doesn't stop any calls, so nothing
+dangerous is tried there. If iOS refuses, the app is started normally and those findings stay open.
 
 ## What watching the app means
 
@@ -293,10 +323,10 @@ review, then `bootstrap.sh` again.
 | Smooth live view | About one picture a second | A scrcpy stream for Android, WebDriverAgent's video stream for iPhone |
 | Installing from a file | An APK, a [split app](#split-apps), or an IPA signed for that iPhone | App bundles (`.aab`): export APKs from one first |
 | Installing from a store | Opens the page; you tap Install | No dependable automatic way. The phone needs a store account. App Store files are encrypted, so findings about code need your own build |
-| Telling an app's traffic from the phone's | By host name | Per-app attribution, on rooted phones |
+| Telling an app's traffic from the phone's | On Android, by the app that opened each connection. On an iPhone, by host name | iOS doesn't say which app a connection belongs to |
 | Mac asleep, or app closed, during a run | The app keeps the Mac from idling to sleep, and with a local model a dropped connection is picked up again. Closing the lid or the app leaves the capture running until stopped | A job runner on the box that finishes the run, and a time limit |
 | Two clients on one phone | A second capture is refused | One lock per phone for the whole run |
-| Blocking changes to servers during a check | The model is told not to | A proxy rule that blocks unwanted requests |
+| Blocking changes to servers | [Stopped at the box](#stopping-changes-on-servers), by the kind of request and its address | Connections that are let through unread can't be looked at |
 
 ## Code
 

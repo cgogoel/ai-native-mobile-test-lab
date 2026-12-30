@@ -3,7 +3,7 @@ import Foundation
 /// A pretend box with two phones, for trying the app (and testing it) without hardware.
 public final class DemoTransport: Transport, @unchecked Sendable {
     final class World { var phones: [(String, String, String)] = [("pixel", "android", "10.77.0.12"), ("iphone", "ios", "10.77.0.13")]
-        var capturing: [String: String] = [:]; var log: [String] = []; var verified: Set<String> = []; var frames = 0; var passed: Set<String> = []
+        var capturing: [String: String] = [:]; var log: [String] = []; var verified: Set<String> = []; var frames = 0; var passed: Set<String> = []; var protected: [Bool] = []
         var probes: [JSONValue] = []; var facts = JSONValue.null; var awake = false; var software = 1; var loaded = false; var removed: Set<String> = [] }
     let world = Locked(World())
     /// Every tool call and command, for tests.
@@ -80,7 +80,7 @@ public final class DemoTransport: Transport, @unchecked Sendable {
         func reply(_ v: JSONValue) { out(JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": v]).line) }
         switch j["method"]?.string {
         case "tools/list": reply(.object(["tools": .array(["ui_tree", "tap_text", "probe_app", "check_phone", "uninstall_app", "ensure_app", "app_facts", "probe_redirect", "loaded_code", "alter_replies", "start_trace", "plant_entries", "app_file_overview", "pass_through"].map { .object(["name": .string($0), "description": .string("demo")]) }
-            + [.object(["name": .string("start_capture"), "inputSchema": .object(["properties": .object(["record_screen": .object([:])])])])])]))
+            + [.object(["name": .string("start_capture"), "inputSchema": .object(["properties": .object(["record_screen": .object([:]), "protect_servers": .object([:])])])])])]))
         case "tools/call":
             let n = j["params"]?["name"]?.string ?? "", a = j["params"]?["arguments"] ?? .null
             world.with { $0.log.append("tool:" + n) }
@@ -135,7 +135,7 @@ public final class DemoTransport: Transport, @unchecked Sendable {
             case "loaded_code": w.loaded = true; return (.object(["files": Self.handoffs["loaded_code"]!]), false)
             case "start_trace": return (.string("watching"), false)
             case "start_capture":
-                w.probes = []; w.loaded = false
+                w.probes = []; w.loaded = false; w.protected.append(a["protect_servers"]?.bool ?? true)
                 if w.capturing[p] != nil { return (.string("\(p) is already capturing"), true) }
                 let f = "20261222-120000-\(p)-\(a["label"]?.string ?? "x")"; w.capturing[p] = f
                 return (.string("capturing into /home/claude/lab/captures/\(f)."), false)

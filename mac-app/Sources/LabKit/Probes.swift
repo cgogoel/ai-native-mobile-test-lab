@@ -11,6 +11,14 @@ public struct BoxFeatures: Equatable, Sendable {
     public var guarded = false
     /// Lets connections that refuse the lab's certificate through unread, so the app keeps working.
     public var passing = false
+    /// Notes screens, sign-in with a finger, and which pages get an app's functions, while it watches.
+    public var screens = false
+    /// Can watch an iPhone app that's signed for development.
+    public var watchesPhone = false
+    /// Stops requests that would change something on a server.
+    public var shield = false
+    /// Reads a receiver's code before sending it anything.
+    public var receivers = false
     /// Can read an app file that isn't installed.
     public var appFiles = false
     public init(probe: Bool = false, recording: Bool = false, settings: Bool = false, uninstall: Bool = false, facts: Bool = false, redirect: Bool = false, handoffs: Bool = false, alter: Bool = false, trace: Bool = false, guarded: Bool = false) {
@@ -24,6 +32,10 @@ public struct BoxFeatures: Equatable, Sendable {
         facts = tools.contains { $0.name == "app_facts" }
         redirect = tools.contains { $0.name == "probe_redirect" }
         guarded = tools.contains { $0.name == "plant_entries" }
+        screens = tools.first { $0.name == "start_trace" }?.description.contains("biometric") ?? false
+        watchesPhone = tools.first { $0.name == "start_trace" }?.description.contains("iPhone app signed") ?? false
+        shield = tools.first { $0.name == "start_capture" }?.schema["properties"]?["protect_servers"] != nil
+        receivers = tools.first { $0.name == "probe_app" }?.schema["properties"]?["careful"] != nil
         passing = tools.contains { $0.name == "pass_through" }
         appFiles = tools.contains { $0.name == "app_file_overview" }
         trace = tools.contains { $0.name == "start_trace" }
@@ -44,6 +56,7 @@ public struct ProbeCall: Hashable, Sendable {
         if op == "redirect" { a["keys"] = .object(keys.mapValues { .string($0) }) } else { a["op"] = .string(op) }
         if !component.isEmpty { a["component"] = .string(component) }
         if !uri.isEmpty { a["uri"] = .string(uri) }
+        if op == "broadcast" { a["careful"] = .bool(true) }   // the box reads the receiver's code first, and may decide against it
         return a
     }
 }
@@ -94,6 +107,7 @@ public enum Probes {
         }
     }
 
+    static func aboutReceiver(_ f: Finding) -> Bool { let t = text(f).lowercased() + (f.code ?? "").lowercased(); return t.contains("receiver") || t.contains("broadcast") }
     /// Components the finding names, in full or by a distinctive last part.
     static func named(_ f: Finding, _ all: [Component]) -> [Component] {
         let t = text(f), files = classes(f)
@@ -156,7 +170,7 @@ public enum Probes {
     /// Names many apps use, for when the finding doesn't show the code.
     static let usualKeys = Dictionary(uniqueKeysWithValues: ["intent", "extra_intent", "target_intent", "next_intent", "forward_intent", "redirect", "android.intent.extra.INTENT"].map { ($0, "intent") })
 
-    static func plan(_ f: Finding, info: JSONValue) -> [ProbeCall] {
+    static func plan(_ f: Finding, info: JSONValue, receivers: Bool = false) -> [ProbeCall] {
         switch f.check {
         case .intentRedirect:
             let keys = redirectKeys(f)
@@ -171,7 +185,8 @@ public enum Probes {
                     let names = c.authority.split(separator: ";").map(String.init)
                     let given = links(f, content: true).filter { u in names.contains { u.hasPrefix("content://\($0)/") || u == "content://\($0)" } }
                     return given.isEmpty ? names.prefix(1).map { ProbeCall(op: "query", uri: "content://\($0)") } : given.prefix(3).map { ProbeCall(op: "query", uri: $0) }
-                default: return []   // sending to a receiver can change the app's data, so it's never automatic
+                case "receiver" where receivers: return [ProbeCall(op: "broadcast", component: c.name)]
+                default: return []   // sending to a receiver can change the app's data
                 }
             }
         default: return []
@@ -181,14 +196,15 @@ public enum Probes {
     /// do nothing until their welcome screens are done, and only then switch some components on.
     static func settled(_ c: ProbeCall, _ r: JSONValue) -> Bool {
         let s = r["status"]?.string
-        return c.op == "redirect" ? s == "redirected" : s == "reached" || s == "denied"
+        return c.op == "redirect" ? s == "redirected" : s == "reached" || s == "denied" || s == "not_sent"
     }
-    static func again(_ findings: [Finding], info: JSONValue, tries: [(call: ProbeCall, result: JSONValue)]) -> [ProbeCall] {
-        plan(findings, info: info).calls.filter { c in !tries.contains { $0.call == c && settled(c, $0.result) } }
+    static func again(_ findings: [Finding], info: JSONValue, tries: [(call: ProbeCall, result: JSONValue)], receivers: Bool = false) -> [ProbeCall] {
+        plan(findings, info: info, receivers: receivers).calls.filter { c in !tries.contains { $0.call == c && settled(c, $0.result) } }
     }
-    public static func plan(_ findings: [Finding], info: JSONValue) -> (calls: [ProbeCall], all: Int) {
+    /// `receivers`: the app is watched with its dangerous calls stopped, and the person allowed crafted input.
+    public static func plan(_ findings: [Finding], info: JSONValue, receivers: Bool = false) -> (calls: [ProbeCall], all: Int) {
         var out: [ProbeCall] = [], seen: Set<ProbeCall> = []
-        for c in findings.flatMap({ plan($0, info: info) }) where seen.insert(c).inserted { out.append(c) }
+        for c in findings.flatMap({ plan($0, info: info, receivers: receivers) }) where seen.insert(c).inserted { out.append(c) }
         return (Array(out.prefix(limit)), out.count)
     }
 
@@ -306,9 +322,12 @@ public enum Probes {
                 return out(.partial, "The probe app was refused \(c.name), because it doesn't hold \(c.permission!). But " + (l == "normal" ? "Android gives that one to every app that asks for it." : "nothing on this phone defines that one, so the first app to define it gets to hold it."), mine.flatMap(files) + ["probe/01-info.json"])
             }
             if mine.contains(where: { $0["status"]?.string == "denied" }) { return out(.notReproduced, "Android refused the probe app access to \(list(exposed)).", mine.flatMap(files)) }
+            if let p = mine.first(where: { $0["status"]?.string == "not_sent" }) {
+                return out(.inconclusive, "The installed app exposes \(list(exposed)). Nothing was sent to it: \((p["why"]?.array ?? []).compactMap(\.string).prefix(3).joined(separator: "; ")). If that's fine for this app, ask for it in the prompt.", mine.flatMap(files))
+            }
             if !mine.isEmpty { return out(.inconclusive, "The probe reached no result: \(mine.compactMap { $0["error"]?.string }.first ?? "unknown error")", mine.flatMap(files)) }
             if exposed.contains(where: { $0.kind == "receiver" }) {
-                return out(.inconclusive, "The installed app exposes \(list(exposed)). Nothing was sent to it, because that can change the app's data. Ask for it in the prompt if that's fine.", ["probe/01-info.json"])
+                return out(.inconclusive, "The installed app exposes \(list(exposed)). Nothing was sent to it, because that can change the app's data. With \"Change replies and craft input\" on, a rooted phone tries the ones whose code is harmless. Or ask for it in the prompt.", ["probe/01-info.json"])
             }
             return out(.inconclusive, "The installed app exposes \(list(exposed)), but it wasn't tried in this run.", ["probe/01-info.json"])
         default: break

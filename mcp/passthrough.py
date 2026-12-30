@@ -57,7 +57,7 @@ class PassThrough:
         return self.want
 
     def at(self, host: str) -> dict:
-        return self.hosts.setdefault(host, {"refused": {}, "decrypted": 0, "passing": False, "since": None, "passed": 0, "asked": False})
+        return self.hosts.setdefault(host, {"refused": {}, "decrypted": 0, "passing": False, "since": None, "passed": 0, "asked": False, "ports": []})
 
     def save(self) -> None:
         shown = {h: x for h, x in self.hosts.items() if x["refused"] or x["passed"] or x["passing"]}
@@ -68,8 +68,15 @@ class PassThrough:
         except OSError:
             pass
 
-    def refused(self, host: str, how: str) -> None:
+    def port(self, host: str, client) -> None:
+        """Where on the phone it came from, which is what tells whose connection it was."""
+        p = self.at(host)["ports"]
+        p.append([client.peername[1], round(client.timestamp_start or time.time(), 1)])
+        del p[:-40]
+
+    def refused(self, host: str, how: str, client) -> None:
         x = self.at(host)
+        self.port(host, client)
         x["refused"][how] = x["refused"].get(how, 0) + 1
         w = self.now()
         if (w.get("auto", self.auto) and not x["decrypted"] and not x["passing"] and host != KEEP
@@ -94,6 +101,7 @@ class PassThrough:
             data.ignore_connection = True
             x = self.at(host)
             x["passed"] += 1
+            self.port(host, data.context.client)
             x["asked"] = bool(asked)
             x["since"] = x["since"] or round(time.time(), 1)
             self.save()
@@ -102,7 +110,7 @@ class PassThrough:
         why = data.conn.error or ""
         if "Cannot parse ClientHello" in why or why == "connection closed early":
             return
-        self.refused(self.name(data.context), "certificate" if _CERT.search(why) else "closed" if why == "connection closed" else "other")
+        self.refused(self.name(data.context), "certificate" if _CERT.search(why) else "closed" if why == "connection closed" else "other", data.context.client)
 
     # Some apps finish the handshake, look at the certificate, and only then hang up without a word
     def tls_established_client(self, data) -> None:
@@ -124,7 +132,7 @@ class PassThrough:
         got = self.open.pop(client.id, None)
         # One held open for a while and never used is a spare connection, not a refusal
         if got and time.time() - got[1] < 3:
-            self.refused(got[0], "after")
+            self.refused(got[0], "after", client)
 
     def done(self) -> None:
         self.save()

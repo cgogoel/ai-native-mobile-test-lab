@@ -225,9 +225,30 @@ def parts(path: Path) -> list[Path]:
     return found
 
 
+# What a receiver's code may do that a test shouldn't set off, by the class and name of the call. Calls that cost
+# money or change the phone aren't here: while an app is watched with its dangerous calls stopped, those are.
+CHANGES = [(re.compile(c), re.compile(m, re.I), what) for c, m, what in [
+    (r"^android\.content\.SharedPreferences\$Editor$", r"^(put|remove|clear)", "changes the app's settings"),
+    (r"^android(x)?\..*(SQLite|sqlite)", r"^(execSQL|insert|update|delete|replace|executeUpdateDelete|executeInsert)", "changes its database"),
+    (r"^android\.content\.Content(Resolver|ProviderClient)$", r"^(insert|update|delete|bulkInsert|applyBatch)", "changes stored data"),
+    (r"^android\.content\.(Context|ContextWrapper)$", r"^(deleteFile|deleteDatabase|deleteSharedPreferences|openFileOutput)$", "changes its files"),
+    (r"^java\.io\.File$", r"^(delete|deleteOnExit|renameTo|createNewFile)$", "changes its files"),
+    (r"^java\.(io\.(FileOutputStream|FileWriter|RandomAccessFile)|nio\.file\.Files)$", r"^(<init>|write|delete|move|copy)", "changes its files"),
+    (r"^(java\.net\.(URL|HttpURLConnection|Socket)|javax\.net\.|okhttp3\.|retrofit2\.|com\.android\.volley\.|io\.ktor\.|org\.apache\.http\.)", r"^(openConnection|openStream|connect|newCall|execute|enqueue|add|<init>)$", "contacts a server"),
+    (r"^android\.webkit\.(CookieManager|WebStorage)$", r"^(remove|delete|setCookie)", "changes its web sign-in"),
+    (r"^android\.accounts\.AccountManager$", r"^(remove|add|set|invalidate|clear)", "changes accounts"),
+    (r"^android\.content\.(Context|ContextWrapper)$", r"^(startService|startForegroundService|bindService|sendBroadcast|sendOrderedBroadcast)$", "hands it on to other code"),
+    (r"^(android\.app\.job\.|androidx\.work\.|androidx\.core\.app\.JobIntentService)", r"^(schedule|enqueue)", "hands it on to other code"),
+    (r"^(java\.lang\.reflect\.Method|java\.lang\.Runtime|java\.lang\.ProcessBuilder)$", r"^(invoke|exec|start)$", "runs something that can't be read here"),
+    (r"^(java\.lang\.System|android\.os\.Process)$", r"^(exit|killProcess)$", "closes the app")]]
+# The app's own functions, by what their names say
+SAYS = re.compile(r"(delete|erase|wipe|logout|log_out|signout|sign_out|uninstall|purge|factoryreset|clear(?!focus|animation)|unregister|deactivat|cancelorder|pay(?!load)|purchase|transfer|checkout)", re.I)
+SYSTEM_CLASS = re.compile(r"^(java|javax|android|androidx|dalvik|kotlin|kotlinx|sun|org\.(json|xml|w3c))\.")
+
+
 class Android:
-    def __init__(self, path: Path) -> None:
-        self.app = appfacts.AndroidApp(parts(path))
+    def __init__(self, path: Path, files: list[Path] | None = None) -> None:
+        self.app = appfacts.AndroidApp(files or parts(path))
         self.package = str(self.app.manifest.attrs.get("package", ""))
 
     def dexes(self) -> Iterator[Dex]:
@@ -331,6 +352,79 @@ class Android:
                 res["implements"] = [name(d.type(t)) for t in struct.unpack_from(f"<{k}H", d.b, faces + 4)]
             return res
         raise ValueError(f"there's no class {cls} in this app")
+
+    def receives(self, cls: str, method: str = "onReceive", most: int = 150) -> dict[str, Any]:
+        """What a receiver does with what it's sent, following its calls through the app. `safe` only when all of it could be
+        read and none of it changes data, contacts a server or hands the work to something else."""
+        dexes = list(self.dexes())
+        where = {c: (d, at) for d in dexes for c, at in d.classes.items()}
+        kids: dict[str, list[str]] = {}
+        for d in dexes:
+            for c, at in d.classes.items():
+                _, _, sup, faces = struct.unpack_from("<4I", d.b, at)
+                up = [d.type(sup)] if sup != 0xFFFFFFFF else []
+                if faces:
+                    k = struct.unpack_from("<I", d.b, faces)[0]
+                    up += [d.type(t) for t in struct.unpack_from(f"<{k}H", d.b, faces + 4)]
+                for u in up:
+                    kids.setdefault(u, []).append(c)
+        start = "L" + cls.replace(".", "/") + ";"
+        if start not in where:
+            raise ValueError(f"there's no class {cls} in this app")
+        why: dict[str, None] = {}
+        keys: dict[str, None] = {}
+        todo, done = [(start, method, "")], set()
+
+        def parent(c: str) -> str:
+            d, at = where[c]
+            sup = struct.unpack_from("<I", d.b, at + 8)[0]
+            return d.type(sup) if sup != 0xFFFFFFFF else ""
+
+        while todo:
+            if len(done) >= most:
+                why["does more than could be followed"] = None
+                break
+            c, m, p = todo.pop()
+            if (c, m, p) in done:
+                continue
+            done.add((c, m, p))
+            at, code = c, None
+            while at in where and code is None:   # the class itself, or the first one above it that has it
+                d, off = where[at]
+                code = next(((d, x) for i, x in d.bodies(off) if d.method(i)[1] == m and (not p or d.proto(d.method(i)[2]) == p)), None)
+                at = parent(at) if code is None else at
+            if code is None or not code[1]:
+                below = [k for k in kids.get(c, []) if k != c]
+                if code is None and at and SYSTEM_CLASS.match(name(at)) and not below:
+                    continue                    # Android's own version of it
+                if not below or len(below) > 8:
+                    why[f"calls {name(c).rsplit('.', 1)[-1]}.{m}, which can't be read"] = None
+                else:
+                    todo += [(k, m, p) for k in below]
+                continue
+            d, x = code
+            u, texts, reads = d.units(x), [], False
+            for i, op in d.steps(u):
+                if op in (0x1A, 0x1B):
+                    texts.append(d.string(u[i + 1] | (u[i + 2] << 16 if op == 0x1B else 0)))
+                elif 0x6E <= op <= 0x72 or 0x74 <= op <= 0x78:
+                    to, n, proto = d.method(u[i + 1])
+                    full = name(to)
+                    if full in ("android.content.Intent", "android.os.Bundle") and n.startswith("get") and ("Extra" in n or full.endswith("Bundle")):
+                        reads = True
+                    hit = next((w for a, b, w in CHANGES if a.search(full) and b.search(n)), None)
+                    if hit:
+                        why[hit] = None
+                    elif not SYSTEM_CLASS.match(full):
+                        if SAYS.search(n):
+                            why[f"calls {full.rsplit('.', 1)[-1]}.{n}"] = None
+                        if to in where:
+                            todo.append((to, n, d.proto(proto)))
+                    elif n == "start" and full == "java.lang.Thread" or n in ("execute", "submit", "post", "postDelayed", "launch"):
+                        why["goes on in the background, where it can't be followed"] = None
+            if reads:
+                keys.update((t, None) for t in texts if re.fullmatch(r"[A-Za-z][\w.-]{0,60}", t))
+        return {"class": cls, "safe": not why, "why": list(why)[:8], "methods_read": len(done), "keys": [k for k in keys if "." not in k or k.count(".") < 3][:10]}
 
     def search(self, text: str) -> dict[str, Any]:
         """Classes by name, and code that holds a text or calls a function whose name has it."""

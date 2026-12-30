@@ -104,6 +104,69 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(Judge.judge(ipc, analysis: a, android: false, box: new).verdict, .notTested)
         XCTAssertEqual(Judge.judge(ipc, analysis: a, android: true, box: new).verdict, .inconclusive)
     }
+    @MainActor func testStopsServerChangesByDefault() async throws {
+        let d = DemoTransport(delay: 0.01), m = await connected(d); XCTAssertTrue(m.features.shield)
+        var s = RunSpec(); XCTAssertTrue(s.protect); s.phone = "pixel"; s.app = "com.example.shop"; s.driver = .claude; s.prompt = "Look around"
+        await m.start(s); XCTAssertEqual(d.world.with { $0.protected }, [true])
+        s.protect = false; await m.start(s); XCTAssertEqual(d.world.with { $0.protected }, [true, false])
+        let r = try XCTUnwrap(m.runs.first); XCTAssertEqual(m.store.spec(r).protect, false)
+    }
+    func testWatchedOnAnIPhone() {
+        func f(_ t: String, _ w: String? = nil) -> Finding { var x = Finding(id: t, title: t, detail: "", severity: .low, source: "s", locations: ["Shop/PayView.swift:12"], check: .trace); x.watch = w; return x }
+        var box = BoxFeatures(trace: true); box.screens = true
+        func v(_ x: Finding, _ a: String) -> Outcome { Judge.judge(x, analysis: JSONValue.parse(a)!, android: false, box: box) }
+        let ecb = #"{"trace":{"main_watched":true,"events":[{"kind":"cipher","flags":["ecb"],"at":["PayView.go"],"algorithm":"AES/ECB"}]}}"#
+        XCTAssertEqual(v(f("ECB"), ecb).verdict, .validated); XCTAssertEqual(v(f("ECB"), "{}").verdict, .notTested); XCTAssertTrue(v(f("ECB"), "{}").reason.contains("signed for development"))
+        XCTAssertEqual(v(f("Missing FLAG_SECURE"), ecb).verdict, .notTested); XCTAssertEqual(v(f("k", "keychain:always"), #"{"trace":{"main_watched":true,"events":[{"kind":"keychain","flags":["always"],"at":["PayView.save"]}]}}"#).verdict, .validated)
+    }
+    func testReceivers() {
+        let info = JSONValue.parse(#"{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]}"#)!, box = BoxFeatures(probe: true)
+        func f(_ n: String) -> Finding { Finding(id: n, title: "Exported receiver \(n)", detail: "", severity: .low, source: "s", check: .exportedComponent) }
+        XCTAssertTrue(Probes.aboutReceiver(f("com.x.ShowReceiver"))); XCTAssertTrue(Probes.plan([f("com.x.ShowReceiver")], info: info).calls.isEmpty)
+        let c = Probes.plan([f("com.x.ShowReceiver"), f("com.x.WipeReceiver")], info: info, receivers: true).calls
+        XCTAssertEqual(c.map(\.op), ["broadcast", "broadcast"]); XCTAssertEqual(c[0].arguments(phone: "p", app: "com.x")["careful"], .bool(true))
+        let a = JSONValue.parse(#"{"app_info":{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]},"probes":[{"request":{"op":"broadcast","component":"com.x.ShowReceiver"},"status":"reached","file":"probe/02.json"},{"request":{"op":"broadcast","component":"com.x.WipeReceiver"},"status":"not_sent","why":["its code changes its database"],"file":"probe/03.json"}]}"#)!
+        XCTAssertEqual(Judge.judge(f("com.x.ShowReceiver"), analysis: a, android: true, box: box).verdict, .validated)
+        let w = Judge.judge(f("com.x.WipeReceiver"), analysis: a, android: true, box: box); XCTAssertEqual(w.verdict, .inconclusive); XCTAssertTrue(w.reason.contains("changes its database"))
+        XCTAssertTrue(Probes.again([f("com.x.WipeReceiver")], info: info, tries: [(ProbeCall(op: "broadcast", component: "com.x.WipeReceiver"), a["probes"]!.array![1])], receivers: true).isEmpty)
+    }
+    func testWhoseTraffic() {
+        var f = Finding(id: "a", title: "x", detail: "", severity: .high, source: "x"); f.hosts = ["h.com"]
+        func v(_ c: Check, _ row: String, _ more: String = #""hosts":[{"host":"h.com"}],"plain_http":{"count":0,"hosts":{}}"#) -> Outcome {
+            f.check = c; return Judge.judge(f, analysis: JSONValue.parse(#"{\#(more),"app_traffic":{"h.com":{\#(row)}}}"#)!, android: true, box: BoxFeatures(trace: true, guarded: true))
+        }
+        let plain = #""hosts":[{"host":"h.com"}],"plain_http":{"count":1,"hosts":{"h.com":1},"urls":["h.com/x"]}"#
+        let app = #""app":2,"app_plain_http":1,"unknown":0,"others":{"com.other":1},"others_plain_http":{}"#, other = #""app":0,"app_plain_http":0,"unknown":0,"others":{"com.other":1},"others_plain_http":{"com.other":1}"#
+        XCTAssertEqual(v(.notPinned, app).verdict, .validated); XCTAssertTrue(v(.notPinned, app).reason.contains("app itself"))
+        XCTAssertEqual(v(.notPinned, other).verdict, .inconclusive); XCTAssertTrue(v(.notPinned, other).reason.contains("com.other"))
+        XCTAssertEqual(v(.notPinned, other.replacingOccurrences(of: #""unknown":0"#, with: #""unknown":1"#)).verdict, .validated)   // one was missed, so it could be the app's
+        XCTAssertEqual(v(.cleartext, app, plain).verdict, .validated); XCTAssertEqual(v(.cleartext, other, plain).verdict, .inconclusive)
+        // The app used the host, but only over HTTPS: the plain request was another app's
+        XCTAssertEqual(v(.cleartext, #""app":2,"app_plain_http":0,"unknown":0,"others":{"com.other":1},"others_plain_http":{"com.other":1}"#, plain).verdict, .inconclusive)
+        f.detail = "10.1.2.3"; let ip = #""server_addresses":{"10.1.2.3":["h.com"]}"#
+        XCTAssertEqual(v(.contacted, app, ip).verdict, .validated); XCTAssertEqual(v(.contacted, other, ip).verdict, .inconclusive)
+    }
+    func testScreensBiometricsAndPages() {
+        func f(_ t: String, _ place: String = "") -> Finding { Finding(id: t, title: t, detail: "", severity: .low, source: "s", locations: place.isEmpty ? [] : [place], check: Check.match(title: t, detail: "", cwes: [])) }
+        for (t, w) in [("Biometric authentication without CryptoObject", "biometric:no_key"), ("Biometric key not invalidated on new enrollment", "biometric:new_prints"), ("Missing FLAG_SECURE", "screen:not_secure"), ("Sensitive content visible in app switcher", "screen:recents"),
+                       ("Sensitive input kept in keyboard cache", "field:learned"), ("Autofill allowed on card field", "field:autofill")] {
+            XCTAssertEqual(f(t).check, .trace, t); XCTAssertEqual(Watched.guess(f(t)), w); XCTAssertNotNil(Watched.flaws[w]); XCTAssertTrue(Watched.isNew(f(t)))
+        }
+        XCTAssertNotEqual(f("App takes a screenshot of other apps").check, .trace); XCTAssertEqual(Watched.guess(f("Uses AES in ECB mode")), "cipher:ecb")
+        var box = BoxFeatures(trace: true); XCTAssertEqual(Judge.judge(f("Missing FLAG_SECURE"), analysis: .null, android: true, box: box).verdict, .notTested); box.screens = true; box.alter = true
+        func v(_ x: Finding, _ events: String) -> Outcome { Judge.judge(x, analysis: JSONValue.parse(#"{"trace":{"main_watched":true,"events":[\#(events)]}}"#)!, android: true, box: box) }
+        let pay = #"{"kind":"screen","flags":["not_secure","recents","sensitive"],"at":["com.shop.Pay.onPause"],"name":"com.shop.Pay"}"#, home = #"{"kind":"screen","flags":["not_secure"],"at":["com.shop.Home.onPause"],"name":"com.shop.Home"}"#, safe = #"{"kind":"screen","flags":[],"at":["com.shop.Safe.onPause"],"name":"com.shop.Safe"}"#
+        XCTAssertEqual(v(f("Missing FLAG_SECURE", "com/shop/Pay.java:3"), pay).verdict, .validated); XCTAssertEqual(v(f("Missing FLAG_SECURE", "com/shop/Safe.java:3"), pay + "," + safe).verdict, .notReproduced)
+        XCTAssertEqual(v(f("Missing FLAG_SECURE"), pay + "," + home).verdict, .validated); XCTAssertEqual(v(f("Missing FLAG_SECURE"), home).verdict, .partial); XCTAssertEqual(v(f("Missing FLAG_SECURE"), safe).verdict, .notReproduced)
+        XCTAssertEqual(v(f("Missing FLAG_SECURE", "com/shop/Other.java:3"), pay).verdict, .partial); XCTAssertEqual(v(f("Sensitive content visible in app switcher"), home).verdict, .notReproduced)
+        let card = #"{"kind":"field","flags":["learned"],"at":["com.shop.Pay.onPause"],"name":"card_number"}"#
+        XCTAssertEqual(v(f("Keyboard cache enabled", "com/shop/Pay.java:3"), card).verdict, .validated); XCTAssertEqual(v(f("Keyboard cache enabled"), card).verdict, .partial); XCTAssertEqual(v(f("Autofill allowed"), card).verdict, .inconclusive)
+        XCTAssertEqual(v(f("Biometric authentication without CryptoObject", "com/shop/Login.java:3"), #"{"kind":"biometric","flags":["no_key"],"at":["com.shop.Login.go"]}"#).verdict, .validated)
+        var b = f("WebView functions", "com/shop/Help.java:9"); b.check = .bridge
+        func page(_ url: String, _ flags: String) -> String { #"{"kind":"bridge_page","flags":[\#(flags)],"at":["com.shop.Help.open"],"name":"\#(url)","functions":["shopApi"]}"# }
+        XCTAssertEqual(v(b, page("http://help.example.com", #""plain_http""#)).verdict, .validated); XCTAssertEqual(v(b, page("https://help.example.com", "")).verdict, .partial); XCTAssertTrue(v(b, page("https://help.example.com", "")).reason.contains("shopApi"))
+        b.locations = ["com/shop/Else.java:1"]; XCTAssertEqual(v(b, page("http://help.example.com", #""plain_http""#)).verdict, .inconclusive)
+    }
     func testRefusedConnections() {
         var f = Finding(id: "a", title: "No pinning", detail: "", severity: .high, source: "x"); f.check = .notPinned; f.hosts = ["pin.example.com"]
         func v(_ cert: String, _ row: String, _ more: String = "") -> Outcome {
@@ -1042,7 +1105,7 @@ final class LabKitTests: XCTestCase {
     }
     @MainActor func testValidationWithProbes() async throws {
         let d = DemoTransport(delay: 0.01), m = await connected(d)
-        var able = m.features; XCTAssertTrue(able.appFiles && able.passing); able.appFiles = false; able.passing = false
+        var able = m.features; XCTAssertTrue(able.appFiles && able.passing); able.appFiles = false; able.passing = false; able.shield = false
         XCTAssertEqual(able, BoxFeatures(probe: true, recording: true, settings: true, uninstall: true, facts: true, redirect: true, handoffs: true, alter: true, trace: true, guarded: true))
         func f(_ c: Check, _ t: String) -> Finding { Finding(id: t, title: t, detail: "", severity: .low, source: "s", check: c) }
         var s = RunSpec(); s.kind = .validation; s.phone = "pixel"; s.app = "com.x"; s.driver = .claude; s.recordScreen = true

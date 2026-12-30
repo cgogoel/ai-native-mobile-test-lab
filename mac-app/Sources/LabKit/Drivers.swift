@@ -56,6 +56,9 @@ public enum AgentRules {
         still fails, call pass_through to see what was refused, and let those hosts through by name, as few as get the app working, then relaunch. \
         If that isn't enough, pass_through with hosts ["*"] shows whether the lab is the cause at all. If the app works then, go back with decrypt \
         ["*"] and find the hosts it needs. What's let through can't be read, so say in your answer which hosts those were.
+
+        The lab may also stop a request that would delete, buy, pay, sign up or change something on a server. The app then shows an \
+        error or does nothing. That's meant to happen: don't try it again another way, and note that it was the lab.
         """
     public static func system(phone: String, app: String, passing: Bool = false) -> String {
         """

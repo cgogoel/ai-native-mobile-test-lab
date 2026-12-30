@@ -78,7 +78,7 @@ public struct RunSetup: Codable, Equatable, Sendable {
     public var prompt = ""
     public var recordScreen = false, resetApp = false, turnOffAfter = false, uninstallAfter = false
     /// Missing from tests made before there was one.
-    public var alter: Bool?
+    public var alter: Bool?, protect: Bool?
     public var skill: UUID?, skillName: String?
     /// The model that was chosen, and the ones that answered.
     public var model: String?, models: [String]?
@@ -101,6 +101,20 @@ public struct Refusal: Equatable, Identifiable, Sendable {
     }
     public var status: String {
         letThrough > 0 ? "Let through, not read" : decrypted > 0 ? "Refused at times, read at others" : "Refused \(refused == 1 ? "once" : "\(refused) times")"
+    }
+}
+/// Which app opened the connections to each host.
+struct Owners {
+    enum Who: Equatable { case app, others([String]), unknown }
+    let rows: [String: JSONValue]
+    init(_ a: JSONValue) { rows = a["app_traffic"]?.object ?? [:] }
+    /// `.others` only when every connection has an owner and none is the app: one that was missed could be the app's.
+    func who(_ hosts: [String], plain: Bool = false) -> Who {
+        let mine = rows.filter { r in hosts.contains { r.key == $0 || r.key.hasSuffix("." + $0) } }.values
+        guard !mine.isEmpty else { return .unknown }
+        if mine.contains(where: { ($0[plain ? "app_plain_http" : "app"]?.int ?? 0) > 0 }) { return .app }
+        let names = Set(mine.flatMap { ($0[plain ? "others_plain_http" : "others"]?.object ?? [:]).keys }).sorted()
+        return names.isEmpty || mine.contains { ($0["unknown"]?.int ?? 0) > 0 } ? .unknown : .others(Array(names.prefix(4)))
     }
 }
 /// What the box is doing with connections that refuse its certificate, during a capture.
@@ -171,6 +185,7 @@ public enum Judge {
             return Facts.judge(f, a, android: android)
         }
         switch check {
+        case .trace where Watched.isNew(f) && !box.screens && box.trace: return out(.notTested, "The box still needs the newer lab software.")
         case .trace, .weakCrypto: return Watched.judge(f, a, android: android)
         case .privateData, .storage, .logs: return Watched.judgeData(f, a, android: android)
         case .contacted: return Watched.judgeContact(f, a)
@@ -194,11 +209,25 @@ public enum Judge {
             : "The app never contacted \(f.hosts.joined(separator: ", ")) during this run."
         func match(_ s: Set<String>) -> [String] { f.hosts.filter { h in s.contains { $0 == h || $0.hasSuffix("." + h) } } }
 
-        let shared = " The capture covers the whole phone, so make sure nothing else on it uses that host."
+        // Newer boxes read from an Android phone which app each connection belongs to
+        let owners = Owners(a), covers = " The capture covers the whole phone, so make sure nothing else on it uses that host."
+        func seenBy(_ hosts: [String], plain: Bool = false) -> String {
+            switch owners.who(hosts, plain: plain) {
+            case .app: return " The app itself opened the connection."
+            case .others(let n): return " It was opened by \(n.joined(separator: ", ")), not by the app under test."
+            case .unknown: return covers
+            }
+        }
+        /// Someone else's traffic says nothing about this app, though a download service may be working for it.
+        func elsewhere(_ hosts: [String], _ what: String, plain: Bool = false) -> Outcome? {
+            guard case .others(let n) = owners.who(hosts, plain: plain) else { return nil }
+            return out(.inconclusive, "\(what) \(hosts.joined(separator: ", ")), but from \(n.joined(separator: ", ")), not from the app under test. If that's a download service, browser or Google Play services, it may have been acting for the app.", ["traffic.har", "owners.json"])
+        }
 
         switch check {
         case .cleartext:
-            let hit = match(plainHosts)
+            let hit = match(plainHosts), shared = seenBy(hit, plain: true)
+            if !hit.isEmpty, let o = elsewhere(hit, "Plain HTTP went to", plain: true) { return o }
             // A finding that gives a full address is about that address, not everything on the host
             let wanted = Probes.plainAddresses(f), seen = (a["plain_http"]?["urls"]?.array ?? a["plain_http"]?["examples"]?.array ?? []).compactMap(\.string)
             if !hit.isEmpty, !wanted.isEmpty, !wanted.contains(where: { $0.hasSuffix("/") && $0.filter { $0 == "/" }.count == 1 }) {
@@ -207,7 +236,7 @@ public enum Judge {
                 }
                 return out(.partial, "Plain HTTP went to \(hit.joined(separator: ", ")), but not to the address in the finding. The app may not have reached that code." + shared, ["traffic.har", "device.pcap"])
             }
-            if !hit.isEmpty { return out(.validated, "Sent over plain HTTP to \(hit.joined(separator: ", ")). The match is by host, so another part of the app may have sent it." + shared, ["traffic.har", "device.pcap"]) }
+            if !hit.isEmpty { return out(.validated, "Sent over plain HTTP to \(hit.joined(separator: ", ")).\(shared) The match is by host, so other code in the app than the flagged code may have sent it.", ["traffic.har", "device.pcap"]) }
             let count = a["plain_http"]?["count"]?.int ?? 0
             if !f.hosts.isEmpty {
                 // The list of examples is capped, so a long one can't rule a host out.
@@ -219,7 +248,8 @@ public enum Judge {
             return out(.inconclusive, "No plain HTTP in this run. The code may not have been reached.")
         case .notPinned:
             guard !f.hosts.isEmpty else { return out(.inconclusive, "The finding names no host, so there's nothing to match. Compare the decrypted hosts in traffic.har with the app's own.", ["traffic.har"]) }
-            let refused = match(failed), open = match(hosts.subtracting(plainHosts))
+            let refused = match(failed), open = match(hosts.subtracting(plainHosts)), shared = seenBy(open)
+            if let o = elsewhere(refused.isEmpty ? open : refused, refused.isEmpty ? "The lab decrypted traffic to" : "The lab's certificate was refused for") { return o }
             if !refused.isEmpty {
                 let what = "The lab's certificate was refused for \(refused.joined(separator: ", "))"
                 if !open.isEmpty { return out(.inconclusive, what + ", but some of its traffic decrypted too.", ["mitmdump.log", "traffic.har"]) }
@@ -308,7 +338,7 @@ public struct RunStore: Sendable {
         s.findings = r.outcomes.map(\.finding); s.reports = reports(r)
         if let u = r.setup {
             s.prompt = u.prompt; s.recordScreen = u.recordScreen; s.resetApp = u.resetApp
-            s.turnOffAfter = u.turnOffAfter; s.uninstallAfter = u.uninstallAfter; s.alter = u.alter ?? false
+            s.turnOffAfter = u.turnOffAfter; s.uninstallAfter = u.uninstallAfter; s.alter = u.alter ?? false; s.protect = u.protect ?? true
         } else {
             // From before settings were kept: what can be told from the run itself
             let mark = "\n\nFrom the person: "

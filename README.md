@@ -223,6 +223,9 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
 | `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
 | `scripts/setup-wifi-ap.sh`, `scripts/lab-ap-ctl` | Isolated Wi-Fi access point for the phones, and the root helper captures use |
+| `mcp/shield.py` | Stops requests that would change something on a server |
+| `mcp/owners.py` | Notes which app each of an Android phone's connections belongs to |
+| `mcp/trace-ios.js` | Watches an iPhone app that's signed for development |
 | `mcp/passthrough.py` | Lets connections that refuse the lab's certificate through unread, so the app keeps working |
 | `mcp/splits.py` | Installs a split Android app, with the parts that phone needs |
 | `mcp/appfacts.py`, `appcode.py`, `handoffs.py`, `observe.py`, `alter.py`, `trace.js` | Reading an app's files and code, working out hand-offs from a recording, finding private data, changing replies, and watching an app run |
@@ -290,10 +293,9 @@ Each phone has its own port on the hub, so the box can turn one on without the o
   phone for full visibility.
 - **Validation goes furthest on a rooted Android phone.** The probe app and changed replies work on any Android phone whose
   traffic can be read. Reading which code an app runs, decoy files and watching need root. On an iPhone, traffic and links can be
-  tested, but not what the app runs.
+  tested, and a build of your own that's signed for development can be watched while it runs.
 - **Some hand-offs have no automatic check yet.** They stay "not tested" until a person decides.
-- **Captures are device-wide:** background OS traffic is reported separately
-  but not attributed per app.
+- **Captures are device-wide.** On Android the analysis says which app opened each connection. On an iPhone it can only go by host name.
 - **Hard power-off** needs a USB hub that uhubctl can switch
   ([compatible list](https://github.com/mvp/uhubctl)); otherwise phones are
   parked. `lab-setup --do power <name>` finds the port and proves the phone comes

@@ -21,6 +21,7 @@
 #   device.log      the phone's own log for the length of the run. Android: logcat (main,
 #                   system, crash and events). iPhone: its system log
 #   app.log         Android, with --app: the lines from that app, or that name it
+#   owners.json     Android: which app each connection belongs to
 #   mitmdump.log, pcap.log, meta.json
 #
 # Usage:
@@ -205,6 +206,8 @@ cmd_start() {
   local pass=${CAPTURECTL_PASS:-auto}
   ((!untrusted)) || pass=off
   [[ -r /opt/lab-mcp/passthrough.py ]] && mode_args+=(-s /opt/lab-mcp/passthrough.py)
+  # Does nothing unless a test asks for it (lab-mcp's start_capture)
+  [[ -r /opt/lab-mcp/shield.py ]] && mode_args+=(-s /opt/lab-mcp/shield.py)
   LAB_PASS="$pass" LAB_RUN_DIR="$dir" SSLKEYLOGFILE="$dir/sslkeys.log" spawn "$dir/mitmdump.pid" \
     mitmdump "${mode_args[@]}" \
       -w "$dir/flows.mitm" --set "hardump=$dir/traffic.har" \
@@ -273,6 +276,9 @@ cmd_start() {
     if [[ $TYPE == android && -n $app ]]; then
       uid=$(adb -s "$SERIAL" shell pm list packages -U "$app" 2>/dev/null </dev/null | tr -d '\r' |
         awk -v p="package:$app" '$1 == p { sub(/^uid:/, "", $2); sub(/,.*/, "", $2); print $2; exit }') || true
+    fi
+    if [[ $TYPE == android && -r /opt/lab-mcp/owners.py ]]; then
+      spawn "$dir/owners.pid" python3 -I /opt/lab-mcp/owners.py "$SERIAL" "$dir" >/dev/null 2>"$dir/owners.err"
     fi
     spawn "$dir/log.pid" "$0" _log "$NAME" "$dir" >"$dir/device.log" 2>"$dir/log.err"
     devlog="device.log"
@@ -411,6 +417,10 @@ stop_one() {
     log "$NAME: finishing the screen recording"
     stop_pid "$(cat "$dir/screen.pid")" 60
     [[ -s $dir/screen.mp4 ]] || warn "$NAME: no screen recording - see $dir/screen.log"
+  fi
+  if [[ -f $dir/owners.pid ]]; then
+    stop_pid "$(cat "$dir/owners.pid")" 5
+    [[ -s $dir/owners.err ]] || rm -f "$dir/owners.err"
   fi
   if [[ -f $dir/log.pid ]]; then
     stop_pid "$(cat "$dir/log.pid")" 5

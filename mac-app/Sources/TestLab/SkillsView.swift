@@ -95,10 +95,13 @@ struct SkillPicker: View {
     @Binding var skill: Skill?
     let forPaths: Bool
     private var offered: [Skill] { model.skills.filter { forPaths ? $0.forPaths : $0.forTests } }
+    /// Set up for something else, but still yours to choose.
+    private var others: [Skill] { model.skills.filter { forPaths ? !$0.forPaths : !$0.forTests } }
     var body: some View {
         Picker("Skill", selection: Binding<UUID?>(get: { skill?.id }, set: { skill = model.skill($0) })) {
             Text("None").tag(UUID?.none)
             ForEach(offered) { Text($0.name).tag(UUID?.some($0.id)) }
+            if !others.isEmpty { Section(forPaths ? "For tests" : "For attack paths") { ForEach(others) { Text($0.name).tag(UUID?.some($0.id)) } } }
         }
     }
 }

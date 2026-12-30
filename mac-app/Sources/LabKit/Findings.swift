@@ -166,6 +166,7 @@ public enum Check: String, Codable, CaseIterable, Identifiable, Sendable {
         if t.contains("pinning") { return nil }
         if t.contains("intent redirect") || t.contains("redirects incoming intent") { return .intentRedirect }
         if Fact.match(title: title) != nil { return .appFact }
+        if Watched.onScreen(t) != nil { return .trace }
         // Debugging of web pages is a different switch from a debuggable app
         if t.contains("webview") && t.contains("debug") { return nil }
         if t.contains("cryptographic iv") || t.contains("initialization vector") { return .weakCrypto }

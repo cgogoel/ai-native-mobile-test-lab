@@ -27,7 +27,7 @@ function main() {
     // A few kinds are called all the time. After enough of them only new markers are worth the wait.
     calls[kind] = (calls[kind] || 0) + 1;
     if (calls[kind] > 3000 && !marker) return;
-    const at = callers();
+    const at = (extra && extra.at) || callers();
     if (!at.length) return;            // Android's own doing
     const id = [kind, flags.join(','), at[0], marker, (extra || {}).name || ''].join('|');
     if (seen[id]) return;
@@ -174,9 +174,37 @@ function main() {
 
   // ---- web pages
   const S = 'android.webkit.WebSettings';
-  watch('android.webkit.WebView', 'addJavascriptInterface', a => note('web', ['bridge'], [], { name: text(a[1]).slice(0, 60), object: classOf(a[0]) }));
+  // Which pages get to see an app's functions: once a view has some, every page it opens is noted by its
+  // address up to the host, and nothing after that
+  const views = {}, clients = {};
+  const viewId = v => { try { return String(Java.use('java.lang.System').identityHashCode(v)); } catch (e) { return ''; } };
+  const origin = u => { const m = /^([a-z][\w+.-]*):(?:\/\/([^\/?#]*))?/i.exec(u); return m ? m[1].toLowerCase() + '://' + text(m[2]).replace(/^.*@/, '').toLowerCase() : ''; };
+  function pageIn(view, url) {
+    const v = views[viewId(view)], u = text(url);
+    if (!v || !v.names.length || !/^(https?|file|content|data):/i.test(u)) return;
+    const f = [];
+    if (/^http:/i.test(u)) f.push('plain_http');
+    if (/^(file|content):/i.test(u)) f.push('local');
+    if (u.indexOf('/testlab/') >= 0) f.push('lab_page');
+    note('bridge_page', f, [u], { name: origin(u), functions: v.names.slice(0, 20), at: v.at });
+  }
+  watch('android.webkit.WebView', 'addJavascriptInterface', (a, self) => {
+    const id = viewId(self), n = text(a[1]).slice(0, 60), at = callers();
+    note('web', ['bridge'], [], { name: n, object: classOf(a[0]) });
+    if (id) { const v = views[id] = views[id] || { names: [], at: at }; if (v.names.indexOf(n) < 0) v.names.push(n); }
+  });
+  watch('android.webkit.WebView', 'removeJavascriptInterface', (a, self) => { const v = views[viewId(self)]; if (v) v.names = v.names.filter(n => n !== text(a[0]).slice(0, 60)); });
+  const started = a => pageIn(a[0], a[1]);
+  watch('android.webkit.WebViewClient', 'onPageStarted', started);
+  watch('android.webkit.WebView', 'setWebViewClient', a => {
+    const c = a[0] ? classOf(a[0]) : '';
+    if (!c || clients[c]) return;
+    clients[c] = true;
+    // Only a class with its own version: an inherited one is the one watched above
+    if (Array.from(Java.use(c).class.getDeclaredMethods()).some(m => text(m.getName()) === 'onPageStarted')) watch(c, 'onPageStarted', started);
+  });
   watch('android.webkit.WebView', 'setWebContentsDebuggingEnabled', a => { if (a[0]) note('web', ['debug'], []); });
-  ['loadUrl', 'loadData', 'loadDataWithBaseURL', 'evaluateJavascript'].forEach(m => watch('android.webkit.WebView', m, a => note('page', [], [a[0], a[1]])));
+  ['loadUrl', 'loadData', 'loadDataWithBaseURL', 'evaluateJavascript'].forEach(m => watch('android.webkit.WebView', m, (a, self) => { note('page', [], [a[0], a[1]]); if (/^loadUrl$|BaseURL$/.test(m)) pageIn(self, a[0]); }));
   ['postWebMessage', 'createWebMessageChannel'].forEach(m => watch('android.webkit.WebView', m, () => note('web', ['message'], [])));
   watch('android.webkit.SslErrorHandler', 'proceed', () => note('web', ['ssl_proceed'], []));
   watch('android.webkit.CookieManager', 'setCookie', a => {
@@ -304,6 +332,48 @@ function main() {
   watch('dalvik.system.BaseDexClassLoader', '$init', a => { const p = text(a[0]); note('load', /^\/(storage|sdcard)\//.test(p) ? ['external'] : /^\/data\/(data|user)/.test(p) ? ['own_storage'] : [], [p]); });
   watch('java.lang.Runtime', 'load0', a => { const p = text(a[1]); note('load', /^\/data\/(data|user)/.test(p) ? ['own_storage'] : [], [p]); });
   watch('android.app.ContextImpl', 'createPackageContext', a => { if (a[1] & 1) note('load', a[1] & 2 ? ['package', 'ignore_security'] : ['package'], [a[0]]); });
+  // ---- signing in with a finger or face. Without a key that it unlocks, the app only gets a "yes", which can be faked on the phone
+  let screenNow = '';
+  const here = () => { const c = callers(); return c.length ? c : screenNow ? [screenNow + '.onScreen'] : []; };
+  const keyed = a => Array.from(a).some(x => x && /CryptoObject/.test(text(x.$className) || classOf(x)));
+  ['android.hardware.biometrics.BiometricPrompt', 'androidx.biometric.BiometricPrompt', 'android.hardware.fingerprint.FingerprintManager'].forEach(c =>
+    watch(c, 'authenticate', a => note('biometric', [keyed(a) ? 'key' : 'no_key'], [], { at: here() })));
+  watch('android.security.keystore.KeyGenParameterSpec$Builder', 'setInvalidatedByBiometricEnrollment', a => { if (a[0] === false) note('biometric', ['new_prints'], []); });
+
+  // ---- what a screen gives away: pictures of it, and text fields a keyboard learns from. Read as the app leaves
+  // the screen. Fields are named by the app's own name for them, never by what's in them
+  const recents = {}, SENSITIVE = /card|cvv|cvc|(^|_)pan($|_)|iban|account_?(no|num)|acct|passw|passcode|pwd|secret|otp|(^|_)pin($|_|code)|ssn|social_?sec|seed|mnemonic|security_?code/i;
+  function fields(activity) {
+    const found = [], VG = Java.use('android.view.ViewGroup'), TV = Java.use('android.widget.TextView'), todo = [activity.getWindow().getDecorView()];
+    for (let n = 0; todo.length && n < 600; n++) {
+      const v = todo.pop();
+      if (!v || v.getVisibility() !== 0) continue;
+      if (VG.class.isInstance(v)) { const g = Java.cast(v, VG); for (let i = 0; i < g.getChildCount(); i++) todo.push(g.getChildAt(i)); continue; }
+      if (!TV.class.isInstance(v)) continue;
+      const t = Java.cast(v, TV), type = t.getInputType();
+      if (!type) continue;                       // shows text, and takes none
+      let name = ''; try { name = text(v.getResources().getResourceEntryName(v.getId())); } catch (e) { }
+      const word = type & 15, kind = type & 0xff0, hidden = (word === 1 && [0x80, 0x90, 0xe0].indexOf(kind) >= 0) || (word === 2 && kind === 0x10);
+      if (!hidden && !SENSITIVE.test(name)) continue;
+      found.push({ name: name || 'password field', hidden: hidden,
+        learned: !hidden && word === 1 && !(type & 0x80000) && !(t.getImeOptions() & 0x1000000),
+        autofill: !hidden && [2, 8].indexOf(t.getImportantForAutofill ? t.getImportantForAutofill() : 2) < 0 });
+    }
+    return found;
+  }
+  watch('android.app.Activity', 'onResume', (a, self) => { screenNow = classOf(self); });
+  watch('android.app.Activity', 'setRecentsScreenshotEnabled', (a, self) => { recents[classOf(self)] = a[0] === false; });
+  watch('android.app.Activity', 'onPause', (a, self) => {
+    const c = classOf(self);
+    if (!c || FRAMEWORK.test(c)) return;
+    const open = !(self.getWindow().getAttributes().flags.value & 0x2000), f = [];
+    let found = []; try { found = fields(self); } catch (e) { }
+    if (open) f.push('not_secure');
+    if (open && !recents[c]) f.push('recents');
+    if (found.length) f.push('sensitive');
+    note('screen', f, [], { name: c, at: [c + '.onPause'], fields: found.map(x => x.name).slice(0, 12) });
+    found.forEach(x => { if (x.learned) note('field', ['learned'], [], { name: x.name, at: [c + '.onPause'] }); if (x.autofill) note('field', ['autofill'], [], { name: x.name, at: [c + '.onPause'] }); });
+  });
   watch('android.hardware.biometrics.BiometricPrompt$Builder', 'setAllowedAuthenticators', a => { const f = []; if ((a[0] & 0xff) === 0xff) f.push('weak'); if (a[0] & 0x8000) f.push('credential'); note('biometric', f, []); });
   // ---- code from others, and what's left
   watch('android.app.PendingIntent', 'send', (a, self) => { const by = text(self.getCreatorPackage()); note('pending_send', by && by !== me() ? ['foreign'] : [], []); });

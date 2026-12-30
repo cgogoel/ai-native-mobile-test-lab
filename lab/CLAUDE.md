@@ -35,11 +35,17 @@ enforce the lab's safety rules and always clean up.
 - To see what other apps on an Android phone can reach in the app under test, use
   `probe_info` (what it exposes) then `probe_app` (try one thing from an app with no
   permissions). Both need a running capture for that app. Use markers like LABTEST1 as
-  values. `op: "broadcast"` can change the app's data, so ask first. "reached" shows
+  values. `op: "broadcast"` can change the app's data: pass `careful: true`, and the box reads the
+  receiver's code before deciding, or ask first. "reached" shows
   access, not how serious it is. `probe_redirect` tries whether an exposed screen opens
   an intent it's handed.
 - `app_facts` reads what the installed app declares (network settings, permissions, links,
   versions) from its own files. It also needs a running capture for that app.
+- Requests that would delete, buy, pay, sign up or change something on a server are stopped at the box
+  (`protect_servers`, on by default; `blocked` in the analysis). An error in the app right after one is
+  the lab's doing. Turn it off only when the owner asks for such a step.
+- `app_traffic` in the analysis says which Android app opened the connections to each host. Go by it.
+- `start_trace` also works on an iPhone app the owner signed for development. Nothing is stopped there.
 - For video of the screen, pass `record_screen: true` to `start_capture` or
   `run_traffic_test`. It's saved as `screen.mp4` when the capture stops.
 - Never describe a screen you haven't actually been shown.
@@ -83,6 +89,7 @@ finish steps 6 and 7, even if the test fails or you are interrupted:
   `--app` is only recorded in meta.json. Expect background traffic from the
   OS vendor's services and the WireGuard app; list it separately under
   "Background traffic" rather than attributing it to the app.
+  `app_traffic` in the analysis names the app behind each connection on Android.
 
 ## Driving the phones directly
 

@@ -629,6 +629,11 @@ enum HandOffs {
                         : out(.inconclusive, "A page got into one of the app's web views and could see \(list). Nothing shows that the flagged code belongs to one of these.", log)
                 }
             }
+            // Which pages a watched app gave its functions to
+            let pages = (a["trace"]?["events"]?.array ?? []).filter { $0["kind"]?.string == "bridge_page" && !($0["flags"]?.array ?? []).contains { $0.string == "lab_page" } }
+            let mineOnly = pages.filter { e in let c = Probes.classes(f); return c.isEmpty || (e["at"]?.array ?? []).compactMap(\.string).contains { at in c.contains { at.hasPrefix($0 + ".") || at.contains("." + $0 + ".") || at.hasPrefix($0 + "$") } } }
+            func from(_ e: [JSONValue]) -> String { e.compactMap { $0["name"]?.string }.unique.prefix(5).joined(separator: ", ") }
+            func names(_ e: [JSONValue]) -> String { e.flatMap { ($0["functions"]?.array ?? []).compactMap(\.string) }.unique.prefix(5).joined(separator: ", ") }
             if !own.isEmpty { return out(.validated, "A page from outside the app opened inside it and could see these app functions: \(own.prefix(5).joined(separator: "; ")). None was called.", log) }
             if seen.contains(where: { $0["from"]?.string == "lab page" }) {
                 return seen.contains { $0["in_app"]?.bool == true } ? out(.notReproduced, "A page from outside opened inside the app, and its script ran, but it saw none of the app's functions.", log)
@@ -638,6 +643,10 @@ enum HandOffs {
                 return out(.validated, "\(p["place"]?.string ?? "A page") arrives over plain HTTP, so anyone on the network can change it. Script added on the way could see these app functions: \(changed.prefix(5).joined(separator: "; ")). None was called.", log + har)
             }
             if !changed.isEmpty { return out(.partial, "Script added to one of the app's own pages could see these app functions: \(changed.prefix(5).joined(separator: "; ")). Whether a page from elsewhere can too wasn't shown.", log) }
+            if let e = mineOnly.first(where: { ($0["flags"]?.array ?? []).contains { $0.string == "plain_http" } }) {
+                return out(.validated, "While the app ran, a page from \(e["name"]?.string ?? "?") could see the app's \(names([e])). It arrives over plain HTTP, so anyone on the network can change it.", ["trace.log"] + har)
+            }
+            if !mineOnly.isEmpty { return out(.partial, "While the app ran, pages from \(from(mineOnly)) could see the app's \(names(mineOnly)). Whether a page from elsewhere can get there wasn't shown.", ["trace.log"]) }
             return out(.inconclusive, seen.contains { $0["kind"]?.string == "page_opened" } ? "The test page opened, but its script didn't run." : "No test page opened in the app. This needs changed replies turned on, and a link or screen that opens web pages.")
         case .testDocument:
             guard android else { return out(.notTested, "This check needs an Android phone.") }

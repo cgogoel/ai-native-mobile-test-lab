@@ -28,6 +28,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -50,6 +51,7 @@ import appcode
 import appfacts
 import handoffs
 import observe
+import owners
 import passthrough
 
 HOME = Path.home()
@@ -75,10 +77,8 @@ KEYS = {
     "wakeup": "KEYCODE_WAKEUP", "escape": "KEYCODE_ESCAPE",
 }
 # Background hosts every Android phone talks to; reported separately.
-BACKGROUND_HOSTS = re.compile(
-    r"(^|\.)(googleapis\.com|gvt1\.com|gvt2\.com|gstatic\.com|google\.com|"
-    r"android\.com|wireguard\.com|apple\.com|icloud\.com|mzstatic\.com)$"
-)
+PHONE_SERVICES = ["googleapis.com", "gvt1.com", "gvt2.com", "gstatic.com", "google.com", "android.com", "wireguard.com", "apple.com", "icloud.com", "mzstatic.com"]
+BACKGROUND_HOSTS = re.compile(r"(^|\.)(" + "|".join(map(re.escape, PHONE_SERVICES)) + ")$")
 
 # Apps reset_app must never clear: lab tooling and core system components.
 PROTECTED_APPS = {
@@ -331,7 +331,7 @@ def download(e: dict[str, Any], u: Any) -> dict[str, Any] | None:
 _FLOWS_SCRIPT = """
 import collections, json, os, re, time
 from mitmproxy import http, tcp
-found, failed, old = [], collections.Counter(), collections.Counter()
+found, failed, old, whose = [], collections.Counter(), collections.Counter(), {}
 def readable(msgs):
     # Whether someone listening in could read it: mostly plain letters, with whole words among them.
     # What's in it stays out of the answer.
@@ -347,8 +347,15 @@ def note(f, kind, host, encrypted, msgs):
                   "first_seen": time.strftime("%H:%M:%S", time.gmtime(f.client_conn.timestamp_start or 0)),
                   "sent": sum(1 for m in msgs if m.from_client), "received": sum(1 for m in msgs if not m.from_client),
                   "bytes": sum(len(m.content) for m in msgs)})
+def mine(f, host, plain):
+    c = f.client_conn
+    whose[f"{host}|{c.id}|{plain}"] = [host, c.peername[1] if c.peername else 0, c.timestamp_start or 0, plain]
 class Read:
     def look(self, f):
+        if isinstance(f, tcp.TCPFlow):
+            a = f.server_conn.address
+            if a: mine(f, a[0], not f.server_conn.tls_established)
+        elif isinstance(f, http.HTTPFlow): mine(f, f.request.pretty_host, f.request.scheme == "http")
         if isinstance(f, http.HTTPFlow):
             if f.websocket:
                 note(f, "websocket", f.request.pretty_host, f.request.scheme == "https", f.websocket.messages)
@@ -359,6 +366,7 @@ class Read:
             note(f, "tcp", f"{a[0]}:{a[1]}" if a else "?", f.server_conn.tls_established, f.messages)
     def websocket_end(self, f): self.look(f)
     def response(self, f):
+        mine(f, f.request.pretty_host, f.request.scheme == "http")
         if str(f.server_conn.tls_version or "") in ("SSLv3", "TLSv1", "TLSv1.1"): old[f"{f.request.pretty_host} {f.server_conn.tls_version}"] += 1
     def error(self, f): self.look(f)
     def tcp_end(self, f): self.look(f)
@@ -368,7 +376,7 @@ class Read:
         for x in found:
             k = json.dumps(x, sort_keys=True)
             if k not in seen: seen.add(k); out.append(x)
-        json.dump({"found": out, "failed": failed.most_common(20), "old": old.most_common(20)}, open(os.environ["LAB_FLOWS_OUT"], "w"))
+        json.dump({"found": out, "failed": failed.most_common(20), "old": old.most_common(20), "whose": list(whose.values())}, open(os.environ["LAB_FLOWS_OUT"], "w"))
 addons = [Read()]
 """
 
@@ -391,7 +399,30 @@ def connections(d: Path) -> dict[str, Any]:
         out["old_tls"] = [x for x, _ in got["old"]]
     if got["failed"]:
         out["failed_requests"] = got["failed"]
+    out["whose"] = got.get("whose", [])
     return out
+
+
+def app_traffic(d: Path, app: str, seen: list[list[Any]], state: dict[str, Any]) -> dict[str, Any]:
+    """Which app opened the connections to each host, from the phone's own list of them."""
+    whose = owners.Match(d, app)
+    if not whose.known:
+        return {}
+    rows: dict[str, dict[str, Any]] = {}
+    for host, port, at, plain in [*seen, *[[h, p, t, False] for h, x in state.get("hosts", {}).items() for p, t in x.get("ports", [])]]:
+        r = rows.setdefault(str(host).lower(), {"app": 0, "app_plain_http": 0, "unknown": 0, "others": Counter(), "others_plain_http": Counter()})
+        name = whose(port, at)
+        if not name:
+            r["unknown"] += 1
+        elif name == app:
+            r["app"] += 1
+            r["app_plain_http"] += bool(plain)
+        else:
+            r["others"][name] += 1
+            if plain:
+                r["others_plain_http"][name] += 1
+    ordered = sorted(rows.items(), key=lambda x: (-x[1]["app"], x[0]))
+    return {"app_traffic": {h: {**r, "others": dict(r["others"].most_common(5)), "others_plain_http": dict(r["others_plain_http"].most_common(5))} for h, r in ordered[:400]}}
 
 
 def passed_traffic(pcap: Path, hosts: dict[str, float]) -> dict[str, bool] | None:
@@ -506,6 +537,11 @@ def analyse(d: Path, top: int = 40) -> dict[str, Any]:
     res.update(log_summary(d))
 
     res.update(connections(d))
+    opened = res.pop("whose", [])
+    res.update(app_traffic(d, res.get("meta", {}).get("app") or "", opened, pass_state(d)))
+    if "app_traffic" in res:
+        res["notes"] = [*res["notes"], "app_traffic says which app opened the connections to each host: app is the one under test, others are named. Go by it rather than by what "
+                        "a host looks like. A download service, browser or Google Play services can be acting for the app. unknown means the phone's list missed it."]
 
     probes = []
     seen_on: list[set[str]] = []
@@ -567,6 +603,10 @@ def analyse(d: Path, top: int = 40) -> dict[str, Any]:
             ip, _, port = c["host"].rpartition(":")
             if c["kind"] == "tcp" and ip in names:
                 c["host"], c["address"] = f"{names[ip]}:{port}", ip
+    if (d / "blocked.jsonl").exists():
+        gone = [json.loads(x) for x in (d / "blocked.jsonl").read_text().splitlines()[:2000] if x.startswith("{")]
+        res["blocked"] = [{**json.loads(k), "times": n} for k, n in Counter(json.dumps({k: x[k] for k in ("method", "place", "why")}) for x in gone).most_common(60)]
+        res["notes"] = [*res["notes"], "The lab stopped the requests under blocked before they reached a server, because they look like they'd change something there. An error the app showed after one of them is the lab's doing, not a fault of the app."]
     if (d / "altered.jsonl").exists():
         seen = [json.loads(x) for x in (d / "altered.jsonl").read_text().splitlines()[:500] if x.startswith("{")]
         want = planted(d).get("token")
@@ -812,12 +852,16 @@ def pass_through(phone_name: str, hosts: list[str] | None = None, decrypt: list[
 
 
 @mcp.tool()
-def start_capture(phone_name: str, label: str, app_id: str | None = None, record_screen: bool = False, untrusted: bool = False) -> str:
+def start_capture(phone_name: str, label: str, app_id: str | None = None, record_screen: bool = False, untrusted: bool = False, protect_servers: bool = True) -> str:
     """Start recording a phone's traffic (decrypted HTTP(S), HAR, and an on-phone PCAP where supported),
     and its screen as video with record_screen. Returns the run folder. With untrusted the proxy uses a
     certificate the phone doesn't trust: anything that still decrypts comes from an app that doesn't check.
     Otherwise, a host that refuses the lab's certificate is let through unread after that, so the app keeps working
-    (see pass_through)."""
+    (see pass_through).
+
+    protect_servers stops requests that would delete, buy, pay, sign up or otherwise change something on a server: the app
+    gets a refusal from the lab, and nothing arrives. Leave it on unless the person asks for such a step themselves.
+    What was stopped is under blocked in the analysis. It can't look inside connections that are let through unread."""
     p = phone(phone_name)
     if not LABEL.match(label):
         raise LabError("label: 1-40 letters, digits, '.', '_' or '-'")
@@ -849,6 +893,10 @@ def start_capture(phone_name: str, label: str, app_id: str | None = None, record
                 note += (" Note: the phone's system store has a different certificate under the lab's name, so apps will refuse the lab's. "
                          "Install the lab's certificate again (lab-setup, Certificate) and restart the phone.")
         meta.write_text(json.dumps(m, indent=2))
+        if protect_servers:
+            tmp = Path(folder) / "shield.tmp"
+            tmp.write_text(json.dumps({"on": True, "skip": PHONE_SERVICES}))
+            tmp.replace(Path(folder) / "shield.json")
     if p["type"] == "ios" and p.get("capture_mode") != "ap":
         note += " The person must switch the iPhone's WireGuard tunnel ON now."
     for line in r.stderr.splitlines():
@@ -1429,6 +1477,7 @@ def probe_app(
     action: str = "",
     uri: str = "",
     extras: dict[str, str | int | bool] | None = None,
+    careful: bool = False,
 ) -> dict[str, Any]:
     """Android: try one thing against the app under test from a separate app with no permissions, to
     show whether any app on the phone could do it. Repeat with other parameters to follow up.
@@ -1436,6 +1485,10 @@ def probe_app(
     activity(component, action?, uri?, extras?)   open one of its screens; a screenshot is saved
     service(component, action?)                   connect to a service and disconnect again
     broadcast(component, action?, uri?, extras?)  send to a receiver. This can change the app's data
+                                                  With careful, the box first reads the receiver's code, and sends a marker only
+                                                  if none of it changes data, contacts a server or can't be followed, and
+                                                  the app is being watched with its dangerous calls stopped. Otherwise status is
+                                                  "not_sent" and why says the reason. Use careful unless the person asked for this one
     deeplink(uri)                                 open a link in the app; a screenshot is saved
     query(uri)                                    read up to 20 rows from its content provider
     read(uri)                                     read the start of a file its content provider serves
@@ -1472,7 +1525,46 @@ def probe_app(
         spec["extras"] = extras
     folder = probe_target(p, app_id)
     with lock(phone_name):
+        if op == "broadcast" and careful:
+            why = careful_broadcast(p, app_id, folder, spec)
+            if why:
+                (folder / "probe").mkdir(exist_ok=True)
+                stem = f"{len(list((folder / 'probe').glob('*.json'))) + 1:02d}-broadcast"
+                res = {"op": "broadcast", "status": "not_sent", "why": why}
+                (folder / "probe" / f"{stem}.json").write_text(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "request": spec, "result": res, "screenshot": None}, indent=2))
+                return {"file": f"probe/{stem}.json", **res}
         return without_values(probe_run(p, folder, spec))
+
+
+def careful_broadcast(p: dict[str, Any], app_id: str, folder: Path, spec: dict[str, Any]) -> list[str]:
+    """Why this receiver shouldn't be sent anything. Empty when it's fine: then `spec` has the action it answers to, and
+    markers under the names its code reads."""
+    if not (folder / "guard.json").exists() or not trace_alive(folder):
+        return ["the app isn't being watched with its dangerous calls stopped, so nothing would hold them back"]
+    try:
+        files = installed_files(p, app_id)
+        code = appcode.Android(files[0], files)
+        row = next((e for e in code.exposed() if e["kind"] == "receiver" and e["name"] == spec["component"]), None)
+        found = code.receives(spec["component"])
+    except (LabError, ValueError, IndexError, struct.error, zipfile.BadZipFile) as e:
+        return [f"its code couldn't be read: {str(e)[:150]}"]
+    if not row:
+        return ["the app's manifest doesn't offer it to other apps"]
+    if not found["safe"]:
+        return [f"its code {w}" for w in found["why"]]
+    if row.get("actions") and not spec.get("action"):
+        spec["action"] = row["actions"][0]
+    if not spec.get("extras"):
+        spec["extras"] = {k: "LABTEST1" for k in found["keys"]} or {"labtest": "LABTEST1"}
+    return []
+
+
+def trace_alive(folder: Path) -> bool:
+    try:
+        pids = [int(x) for x in (folder / "trace.pid").read_text().split()]
+    except (OSError, ValueError):
+        return False
+    return any(Path(f"/proc/{x}").exists() for x in pids)
 
 
 # ---------------------------------------------------------------- private data and the runtime trace
@@ -1649,19 +1741,24 @@ def clean_up(p: dict[str, Any], folder: Path | None) -> None:
 
 
 TRACE_JS = Path(__file__).with_name("trace.js")
+TRACE_IOS_JS = Path(__file__).with_name("trace-ios.js")
 NATIVE_JS = Path(__file__).with_name("native.js")
 
 
 @mcp.tool()
 def start_trace(phone_name: str, app_id: str, guard: bool = False, native: bool = False) -> str:
-    """Rooted Android: restart the app and watch its risky calls while it's used: cryptography, web pages, intents, files,
-    databases, commands and loaded code. Ordinary calls go on unchanged. Calls that could reset the phone, call, text,
+    """Rooted Android, or an iPhone app signed for development: restart the app and watch its risky calls while it's used: cryptography, web pages, intents, files,
+    databases, commands, loaded code, biometric sign-in, which pages get the app's functions, and which screens and
+    text fields give something away (noted when the app leaves the screen, so visit each one). Ordinary calls go on unchanged. Calls that could reset the phone, call, text,
     install, remove, or change settings, radios or other apps are noted and stopped, so the app sees them fail. guard
     also has Android itself refuse those to the app, checks first on this phone that they're really stopped, and fails
     if anything that matters isn't. A call that a LABTEST marker reaches is noted, which shows that crafted input or a changed reply got there. analyse_run shows the result under trace. Runs until stop_capture,
     or until the app is restarted another way. native also watches the app's own libraries asking for memory they can
-    both write and run: only for findings about that. Some apps close when they notice it."""
-    p = phone(phone_name, "android")
+    both write and run: only for findings about that. Some apps close when they notice it.
+    On an iPhone it only looks: nothing is stopped, and guard and native don't apply. App Store builds can't be watched."""
+    p = phone(phone_name)
+    if p["type"] == "ios":
+        return trace_iphone(p, app_id, guard)
     folder = probe_target(p, app_id)
     stop_trace(folder)
     with lock(phone_name):
@@ -1689,12 +1786,51 @@ def start_trace(phone_name: str, app_id: str, guard: bool = False, native: bool 
     return f"watching {app_id}" + (", with dangerous calls stopped" if guard else "")
 
 
-def trace_with(p: dict[str, Any], folder: Path, target: list[str], log_name: str = "trace.log", native: bool = False) -> int:
+def development_build(app_id: str) -> bool | None:
+    """Whether the newest .ipa of this app on the box lets a debugger in. None if that can't be told."""
+    for f in sorted(APPS.glob("*.ipa"), key=lambda f: -f.stat().st_mtime):
+        try:
+            if appfacts.IPA(f).info.get("CFBundleIdentifier") == app_id:
+                e = appcode.IPhone(f).entitlements()
+                return bool(e.get("get-task-allow")) if e else None
+        except Exception:  # noqa: BLE001 - not an app file, or one that can't be read
+            continue
+    return None
+
+
+def trace_iphone(p: dict[str, Any], app_id: str, guard: bool) -> str:
+    """Frida joins an app that's signed for development by itself, with its helper from ~/.cache/frida."""
+    if guard:
+        raise LabError("on an iPhone nothing can be stopped, so don't try anything dangerous there. Call this without guard")
+    check_app_id(app_id)
+    folder = active_run(p["name"])
+    if not folder or json.loads((folder / "meta.json").read_text()).get("app") != app_id:
+        raise LabError(f"start a capture for {app_id} first")
+    if not (HOME / ".cache/frida/gadget-ios.dylib").exists():
+        raise LabError("Frida's helper for iPhones isn't on the box. Run bootstrap.sh again")
+    if development_build(app_id) is False:
+        raise LabError(f"{app_id} isn't signed for development, so iOS doesn't let anything look inside it. Install a development build of your own app")
+    stop_trace(folder)
+    with lock(p["name"]):
+        run(["pymobiledevice3", "mounter", "auto-mount", "--udid", p["serial"]], timeout=90, check=False)
+        start = trace_with(p, folder, ["-f", app_id], script=TRACE_IOS_JS)
+        try:
+            wait_ready(folder, start, 60)
+        except LabError as e:
+            stop_trace(folder)
+            why = str(e)
+            if re.search(r"get-task-allow|not debuggable|task for pid|unable to (launch|attach)|need Gadget|Unsupported", why, re.I):
+                why = "iOS refused to let Frida into the app. It has to be your own build, signed for development, with Developer Mode on. Frida said: " + why[-200:]
+            raise LabError(why) from None
+    return f"watching {app_id}. Nothing is stopped on an iPhone, so don't try anything dangerous"
+
+
+def trace_with(p: dict[str, Any], folder: Path, target: list[str], log_name: str = "trace.log", native: bool = False, script: Path | None = None) -> int:
     """Start the script on an app or a process. Returns where in the log its own lines begin."""
     path = folder / log_name
     start = path.stat().st_size if path.exists() else 0
     with path.open("a") as log:
-        proc = subprocess.Popen(["frida", "-D", p["serial"], *target, "-l", str(TRACE_JS), *(["-l", str(NATIVE_JS)] if native else []), "-q", "-t", "inf"],
+        proc = subprocess.Popen(["frida", "-D", p["serial"], *target, "-l", str(script or TRACE_JS), *(["-l", str(NATIVE_JS)] if native else []), "-q", "-t", "inf"],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     with (folder / "trace.pid").open("a") as h:
         h.write(f"{proc.pid}\n")
@@ -3174,6 +3310,7 @@ def run_traffic_test(
     settle_seconds: float = 5,
     keep_phone_on: bool = False,
     record_screen: bool = False,
+    protect_servers: bool = True,
 ) -> dict[str, Any]:
     """Run a whole traffic test in one call: start the phone, optionally reset the app, start
     the capture, run the steps in order, let traffic settle, stop the capture and the phone,
@@ -3193,6 +3330,7 @@ def run_traffic_test(
     web_click(text) (Android Chrome: click the first link whose text contains text).
     Set optional=true on a step that may not apply (e.g. a button that might not appear);
     if it fails it's logged as skipped, not as an error.
+    protect_servers stops requests that would change something on a server, as in start_capture.
     Works on Android and iPhone. On an iPhone, steps that tap or type use WebDriverAgent
     (needs the phone in access-point mode); x/y for tap are points from ui_tree.
     """
@@ -3225,7 +3363,7 @@ def run_traffic_test(
             log.append({"step": "setup", "time": datetime.now().isoformat(timespec="seconds"),
                         "action": "reset Safari (before capture)", "result": _reset_safari_fully(phone_name)})
             reset_app_first = False  # done; don't repeat inside the capture
-        start_capture(phone_name, label, app_id, record_screen)
+        start_capture(phone_name, label, app_id, record_screen, protect_servers=protect_servers)
         started_capture = True
         folder = str(active_run(phone_name)) if active_run(phone_name) else None
         time.sleep(2)

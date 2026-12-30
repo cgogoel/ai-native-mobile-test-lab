@@ -11,7 +11,7 @@ enum Watched {
     static let calls = ["cipher": "encryption", "hash": "hashing", "mac": "message authentication", "random": "random numbers", "pbe": "key derivation", "keygen": "key generation", "tls": "TLS setup",
                         "web": "a web view", "cookie": "a cookie", "page": "a web page", "send": "an intent", "pending": "a pending intent", "notify": "a notification", "sql": "a database statement", "query": "a content query",
                         "prefs": "saved settings", "file": "a file", "deserialize": "deserialization", "xml": "XML parsing", "clipboard": "the clipboard", "log": "the log", "exec": "a system command",
-                        "load": "code loading", "memory": "memory for code", "pending_send": "sending a pending intent", "result": "a result receiver", "fragment": "which screen part to open", "view": "a screen", "provider": "sharing a file", "ldap": "an LDAP sign-in", "biometric": "a biometric prompt", "record": "a recording", "property": "a Java property", "keystore": "a key store",
+                        "load": "code loading", "memory": "memory for code", "pending_send": "sending a pending intent", "result": "a result receiver", "fragment": "which screen part to open", "view": "a screen", "provider": "sharing a file", "ldap": "an LDAP sign-in", "biometric": "a biometric prompt", "bridge_page": "a page that can see the app's functions", "screen": "a screen", "field": "a text field", "keychain": "a keychain item", "record": "a recording", "property": "a Java property", "keystore": "a key store",
                         "sms": "sending a text message", "call": "a phone call", "reset": "a restart or reset of the phone", "install": "installing an app", "uninstall": "removing an app", "erase": "erasing an app's data",
                         "settings": "a phone setting", "prop": "a system property", "kill": "stopping another app", "component": "switching app components on or off", "telephony": "the mobile network settings", "wireless": "the Wi-Fi or Bluetooth settings",
                         "update": "a system update", "pin": "pinning the screen", "input": "taps or keys sent to the phone", "at": "a command to the modem", "store": "the phone's messages, calls or contacts"]
@@ -30,12 +30,35 @@ enum Watched {
                         "memory:write_exec": "memory it can both write and run", "memory:explicit": "memory at an address it chose", "pending_send:foreign": "a pending intent made by another app", "view:touch_covered": "a button that accepts touches while covered",
                         "deserialize:any_type": "deserialization that lets the data choose the class", "fragment:allowed": "a check that let a screen part through", "ldap:anonymous": "an LDAP sign-in without a name or password",
                         "query:messages": "the phone's text messages", "keystore:install_cert": "a request to install a certificate", "settings:listener": "access to all notifications",
-                        "biometric:weak": "weak biometrics", "biometric:credential": "the device PIN in place of biometrics"]
+                        "biometric:weak": "weak biometrics", "biometric:credential": "the device PIN in place of biometrics", "biometric:no_key": "a biometric check that unlocks no key", "biometric:new_prints": "a key that still works after a new finger or face is added",
+                        "bridge_page:plain_http": "app functions for a page over plain HTTP", "bridge_page:lab_page": "app functions for a page from outside", "screen:not_secure": "a screen that can be captured", "screen:recents": "a screen that shows in the app switcher",
+                        "field:learned": "a text field the keyboard learns from", "field:autofill": "a text field offered to autofill",
+                        "keychain:always": "a keychain item that can be read while the phone is locked", "keychain:leaves_phone": "a keychain item that goes into backups and to other phones", "file:no_protection": "a file without data protection"]
+    /// What's watched on an iPhone too.
+    static let onPhone: Set<String> = ["cipher", "hash", "mac", "random", "pbe", "web", "page", "send", "sql", "prefs", "file", "clipboard", "log", "load", "biometric", "bridge_page", "field", "keychain"]
+    /// Calls only a newer box looks for.
+    static func isNew(_ f: Finding) -> Bool { f.check == .trace && ["screen", "field", "bridge_page", "keychain", "file:no_protection", "biometric:no_key", "biometric:new_prints"].contains { (f.watch ?? guess(f)).hasPrefix($0) } }
 
+    /// What a title says about sign-in with a finger or face, pictures of the screen, or text fields. nil when it's about something else.
+    static func onScreen(_ t: String) -> String? {
+        func has(_ w: String...) -> Bool { w.contains { t.contains($0) } }
+        if has("biometric", "fingerprint auth", "face auth") {
+            if has("enrol", "invalidat", "new finger") { return "biometric:new_prints" }
+            if has("credential", "passcode", "device pin") { return "biometric:credential" }
+            return has("weak biometric", "class 1", "class 2") ? "biometric:weak" : "biometric:no_key"
+        }
+        if has("app switcher", "task switcher", "recent apps", "recents", "background screen", "backgrounding") { return "screen:recents" }
+        if has("flag_secure") || (has("screenshot", "screen capture") && !has("takes", "taking", "other apps")) { return "screen:not_secure" }
+        if has("ksecattraccessiblealways", "keychain item accessible when", "keychain accessib", "insecure keychain") { return "keychain:always" }
+        if has("autofill") { return "field:autofill" }
+        if has("keyboard cache", "keyboard caching", "keyboard learn", "text suggestion", "autocorrect", "keyboard suggestion") { return "field:learned" }
+        return nil
+    }
     /// For a finding no rule list covers.
     static func guess(_ f: Finding) -> String {
         let t = " " + (f.title + " " + f.rule).lowercased() + " "
         func has(_ w: String...) -> Bool { w.contains { t.contains($0) } }
+        if let s = onScreen(t) { return s }
         if has("ecb") { return "cipher:ecb" }
         if has("constant key", "hardcoded key", "hard-coded key", "hardcoded cryptographic key") { return "cipher:text_key" }
         if has(" iv", "initialization vector") { return has("zero", "null") ? "cipher:zero_iv" : "cipher:repeat_iv" }
@@ -59,7 +82,11 @@ enum Watched {
     }
     private static func decide(_ f: Finding, _ a: JSONValue, android: Bool) -> Outcome {
         func out(_ v: Verdict, _ why: String, _ files: [String] = ["trace.log"]) -> Outcome { Outcome(finding: f, verdict: v, reason: why, evidence: files) }
-        guard android else { return out(.notTested, "Watching an app run needs the rooted Android phone.", []) }
+        let kindHere = split(f.watch ?? guess(f)).kind
+        if !android {
+            guard a["trace"] != nil else { return out(.notTested, "Watching an app run needs the rooted Android phone, or on an iPhone your own build signed for development.", []) }
+            guard onPhone.contains(kindHere) else { return out(.notTested, "The lab doesn't watch for \(calls[kindHere] ?? kindHere) on an iPhone.", []) }
+        }
         if f.watch == "ldap:anonymous" {   // seen in the traffic, not in the app
             guard let all = a["long_connections"]?.array else { return out(.inconclusive, "The box couldn't read the connections in this run.", []) }
             let c = all.filter { $0["anonymous_ldap"]?.bool == true }.compactMap { $0["host"]?.string }
@@ -84,6 +111,7 @@ enum Watched {
                 return classes.contains { $0 == c || $0.hasSuffix("." + c) }
             }
         }
+        if kind == "screen" || kind == "field" { return screens(f, events, kind, flag ?? "", here: { here($0) != nil }) }
         func from(_ e: JSONValue) -> String { e["at"]?.array?.first?.string ?? "the app" }
         let hits = events.filter { e in e["kind"]?.string == kind && (flag == nil || (e["flags"]?.array ?? []).contains { $0.string == flag }) }
         if guarded.contains(kind) {
@@ -112,6 +140,28 @@ enum Watched {
         if let e = marked.first { return out(.partial, "A marker the lab planted reached \(what), but through \(from(e)), not the flagged code.", ["trace.log", "altered.jsonl"]) }
         if let e = hits.first(where: { here($0) != nil }) { return out(.partial, "The flagged code ran: \(here(e)!) got to \(what). No marker from outside was seen in it.") }
         return out(.inconclusive, "The flagged code didn't get to \(what) in this run.")
+    }
+
+    /// Many screens may be captured without harm, so without a class this counts the ones that ask for something private.
+    private static func screens(_ f: Finding, _ events: [JSONValue], _ kind: String, _ flag: String, here: (JSONValue) -> Bool) -> Outcome {
+        func out(_ v: Verdict, _ why: String) -> Outcome { Outcome(finding: f, verdict: v, reason: why, evidence: ["trace.log"]) }
+        func has(_ e: JSONValue, _ s: String) -> Bool { (e["flags"]?.array ?? []).contains { $0.string == s } }
+        func short(_ e: JSONValue) -> String { String((e["name"]?.string ?? "?").split(separator: ".").last ?? "?") }
+        func list(_ e: [JSONValue]) -> String { e.map(short).unique.prefix(5).joined(separator: ", ") }
+        let all = events.filter { $0["kind"]?.string == kind }, hit = all.filter { has($0, flag) }, mine = hit.filter(here)
+        if kind == "field" {
+            let what = flag == "autofill" ? "Android may offer what's typed there to an autofill service" : "The keyboard may learn what's typed there"
+            if !mine.isEmpty { return out(.validated, "On the flagged screen: \(list(mine)). \(what).") }
+            if !hit.isEmpty { return out(.partial, "Fields that look private by their name: \(list(hit)). \(what). The finding doesn't point at the screens they're on.") }
+            return out(.inconclusive, "No field with a private-looking name allowed that on the screens this run left. Fields built with Compose or in web pages aren't seen.")
+        }
+        let how = flag == "recents" ? "shows its content in the app switcher" : "can be captured in a screenshot or recording", many = flag == "recents" ? "show their content in the app switcher" : "can be captured in a screenshot or recording"
+        if let e = mine.first { return out(.validated, "The flagged screen, \(short(e)), \(how)." + (has(e, "sensitive") ? " It asks for something private." : "")) }
+        if let e = all.first(where: here) { return out(.notReproduced, "The flagged screen, \(short(e)), was protected when the app left it.") }
+        let asks = hit.filter { has($0, "sensitive") }
+        if !asks.isEmpty { return out(Probes.classes(f).isEmpty ? .validated : .partial, "\(asks.count) of the \(all.count) screens seen ask for something private and \(many): \(list(asks)).") }
+        if !hit.isEmpty { return out(.partial, "\(hit.count) of the \(all.count) screens seen \(many): \(list(hit)). None had a field with a private-looking name, so look at whether they show anything private.") }
+        return out(all.isEmpty ? .inconclusive : .notReproduced, all.isEmpty ? "The app left no screen while it was watched." : "All \(all.count) screens seen were protected.")
     }
 
     // MARK: Private data
@@ -174,7 +224,12 @@ enum Watched {
         guard let seen = a["server_addresses"]?.object else { return out(.inconclusive, "The box recorded no server addresses in this run.") }
         if let ip = ips.first(where: { seen[$0] != nil }) {
             let names = (seen[ip]?.array ?? []).compactMap(\.string).filter { !$0.isEmpty && !$0.hasPrefix(ip) }
-            return out(.validated, "The phone connected to \(ip)\(names.isEmpty ? "" : " for \(names.prefix(3).joined(separator: ", "))")." + place + " The capture covers the whole phone, so make sure it was this app.", ["traffic.har", "device.pcap"])
+            let what = "The phone connected to \(ip)\(names.isEmpty ? "" : " for \(names.prefix(3).joined(separator: ", "))")."
+            switch Owners(a).who(names) {
+            case .app: return out(.validated, what + " The app itself opened the connection." + place, ["traffic.har", "device.pcap"])
+            case .others(let n): return out(.inconclusive, what + " It was \(n.joined(separator: ", ")), not the app under test." + place, ["traffic.har", "owners.json"])
+            case .unknown: return out(.validated, what + place + " The capture covers the whole phone, so make sure it was this app.", ["traffic.har", "device.pcap"])
+            }
         }
         let hosts = Set(seen.values.flatMap { ($0.array ?? []).compactMap(\.string) })
         if let h = f.hosts.first(where: hosts.contains) { return out(.partial, "The phone connected to \(h), but at another address than the finding's. Large services answer from different places.", ["traffic.har"]) }
@@ -186,6 +241,10 @@ enum Watched {
         let plain = Set((u["plain_http"]?["hosts"]?.object ?? [:]).keys)
         let hosts = (u["hosts"]?.array ?? []).compactMap { $0["host"]?.string }.filter { !plain.contains($0) }
         let mine = hosts.filter { h in f.hosts.contains { h == $0 || h.hasSuffix("." + $0) } }, text = "accepted a certificate the phone doesn't trust, so anyone on the network could read that traffic."
+        // A connection of another app that doesn't check isn't this app's flaw
+        if case .others(let n) = Owners(u).who(mine.isEmpty ? hosts : mine), !hosts.isEmpty {
+            return out(.inconclusive, "The connections that accepted a certificate the phone doesn't trust were opened by \(n.joined(separator: ", ")), not by the app under test.")
+        }
         if !mine.isEmpty { return out(.validated, "The connection to \(mine.prefix(4).joined(separator: ", ")) " + text) }
         if !hosts.isEmpty { return out(.partial, "Connections to \(hosts.prefix(4).joined(separator: ", ")) " + text + " Which code or app made them isn't shown.") }
         let refused = (u["tls_failures"]?["client"]?.array ?? []).count
