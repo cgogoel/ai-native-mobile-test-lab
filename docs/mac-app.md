@@ -3,17 +3,27 @@
 Test Lab is a Mac app for setting up a box, running tests on its phones, and checking
 whether a scanner's findings about your app are real.
 
-**Early version.** The logic is covered by tests against a simulated box and the real
-`lab-setup`. Tests with real phones are just starting.
+The logic is covered by tests against a simulated box. Tests with real phones are newer, so expect rough edges.
 
-## Build it
+## Install it
 
-macOS 14 or later, with Xcode installed.
+macOS 14 or later. Download `Test-Lab.zip` from the
+[latest release](https://github.com/cgogoel/ai-native-mobile-test-lab/releases/latest), open it, and move Test Lab to
+Applications. If macOS says it can't check the app, open **System Settings > Privacy & Security** and choose **Open Anyway**.
+
+Or build it yourself, with Xcode installed. This puts it in Applications too:
 
 ```bash
-cd mac-app
-./make-app.sh --open
+bash mac-app/make-app.sh --install
 ```
+
+### Updating it
+
+Test Lab looks for a new release once a day and says so in the sidebar. **Update and Restart** installs it, and your settings,
+runs and skills stay. **Test Lab > Check for Updates…** looks right away.
+
+An update is only installed if it's signed with the key that belongs to the copy you have. It's downloaded from this repo's
+releases, and nothing about you is sent. macOS may ask again whether Test Lab can use its saved passwords and your local network.
 
 To look around without a box, choose **Try with a Simulated Box**. When macOS asks,
 allow access to your local network, or the app can't reach the box.
@@ -41,7 +51,7 @@ installer's output while it runs. When it's done, the app reconnects by itself, 
 - Phones, captures, sign-ins and settings are kept. Changes you made to the repo's copy on the box are set
   aside in git, not lost, and an agent instruction file you've edited is left alone.
 - Closing the app doesn't stop an update that has started.
-- This updates the box only. To update the app, pull the repo on your Mac and build it again.
+- This updates the box only. The app [updates itself](#updating-it).
 
 On the box itself, `lab-setup --version` shows the same check and `lab-setup --do update` the same update.
 
@@ -336,6 +346,19 @@ SwiftUI layer.
 ```bash
 cd mac-app && swift test
 ```
+
+### Publishing a release
+
+A version tag builds the app on GitHub, tests it, and publishes it (`.github/workflows/release.yml`).
+
+1. Once: run `bash mac-app/new-update-key.sh` on a Mac and commit `mac-app/update-key.pub`. The private half becomes the
+   repository secret `TL_UPDATE_KEY`. If it's ever lost, everyone has to install the next version by hand.
+2. Put the new number in `mac-app/VERSION`, write what's new in `docs/releases/<version>.md`, commit and push.
+3. `git tag v1.2.3 && git push origin v1.2.3`
+
+With an Apple Developer account, add the secrets `APPLE_CERTIFICATE` (a Developer ID Application certificate as a .p12, in
+base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. The app is then notarized, and
+macOS opens it without a warning.
 
 The app needs no extra service on the box: setup is
 [`lab-setup` in JSON mode](setup-protocol.md), tests are `lab-mcp`, and both run over SSH.

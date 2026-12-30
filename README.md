@@ -39,6 +39,8 @@ It works with Claude, with a local model in LM Studio, Ollama or bot.dev, and wi
 | **Record traffic** | Decrypted HTTPS, HAR and PCAP, with the app's screen and logs |
 | **[Compare models and scanners](docs/studies.md)** | Run the same task over several models and inputs, and measure what each finds, misses, makes up and costs |
 
+**[Download Test Lab for Mac](https://github.com/cgogoel/ai-native-mobile-test-lab/releases/latest)**. It updates itself from then on.
+
 The [Mac app](docs/mac-app.md), Test Lab, does all of this without a terminal. It also sets up the box, shows its health and
 phones, keeps it up to date, and keeps your results and [skills](docs/mac-app.md#skills). The box works without it, from any MCP client.
 
@@ -233,7 +235,7 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | `scripts/build-android-tcpdump.sh` | Static arm64 tcpdump for rooted Android |
 | `lab/` | The agents' workspace template: `CLAUDE.md`, permissions, MCP config, phone configs |
 | `system/` | udev rules, systemd units, AppArmor fix |
-| `mac-app/` | Test Lab, the Mac app (early version): set up and update the box, validate findings and attack paths, have models write paths, and run studies. See [docs/mac-app.md](docs/mac-app.md), and [docs/studies.md](docs/studies.md) for comparing models and scanners |
+| `mac-app/` | Test Lab, the Mac app: set up and update the box, validate findings and attack paths, have models write paths, and run studies. See [docs/mac-app.md](docs/mac-app.md), and [docs/studies.md](docs/studies.md) for comparing models and scanners |
 | `client/` | Mac side: `phone-screen` (scrcpy over SSH), `wda-resign` (renews WebDriverAgent's signing), LM Studio MCP config |
 | `reference-apps/` | Marlpost for Android and iPhone, and its servers. See [reference-apps/README.md](reference-apps/README.md) |
 | `docs/` | Attack paths, rule lists, studies, phone setup, Mac setup, troubleshooting, and the protocol for driving `lab-setup` from an app |

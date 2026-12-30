@@ -5,14 +5,20 @@ import LabKit
 @main struct TestLabApp: App {
     @State private var model: AppModel
     @State private var nav = Navigation()
+    @State private var update: AppUpdate
     init() {
+        let info = Bundle.main.infoDictionary ?? [:]
+        _update = State(initialValue: AppUpdate(updater: Updater(app: Bundle.main.bundleURL, info: info), current: info["CFBundleShortVersionString"] as? String ?? "?", quit: { NSApplication.shared.terminate(nil) }))
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         _model = State(initialValue: AppModel(base: support.appendingPathComponent("TestLab"), secrets: Keychain()))
     }
     var body: some Scene {
         WindowGroup("Test Lab") {
-            MainView().environment(model).environment(nav).tint(Color.lab).frame(minWidth: 1080, minHeight: 680)
+            MainView().environment(model).environment(nav).environment(update).tint(Color.lab).frame(minWidth: 1080, minHeight: 680)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.localServer.quit() }
+        }
+        .commands {
+            CommandGroup(after: .appInfo) { Button("Check for Updates…") { Task { await update.check(asked: true) } } }
         }
         // Output of background work, in a window of its own so the main one stays usable
         WindowGroup("Activity", id: "job", for: UUID.self) { id in
@@ -64,15 +70,18 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var nav
 
+    @Environment(AppUpdate.self) private var update
+
     var body: some View {
         @Bindable var nav = nav
         @Bindable var model = model
+        @Bindable var update = update
         NavigationSplitView {
             List(Page.allCases, selection: $nav.page) { p in
                 Label(p.rawValue, systemImage: p.icon).badge(p == .running ? going : 0).tag(p)
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
-            .safeAreaInset(edge: .bottom) { VStack(spacing: 10) { JobList(); LinkBadge() }.padding(12) }
+            .safeAreaInset(edge: .bottom) { VStack(spacing: 10) { UpdateNotice(); JobList(); LinkBadge() }.padding(12) }
         } detail: {
             switch nav.page ?? .status {
             case .status: StatusView()
@@ -88,7 +97,9 @@ struct MainView: View {
             await model.load()
             if model.link == .none, model.box != nil { await model.connect() }
         }
+        .task { while !Task.isCancelled { await update.check(asked: false); try? await Task.sleep(nanoseconds: 3_600_000_000_000) } }
         .sheet(item: $model.importing) { ImportSheet(choice: $0) }
+        .sheet(isPresented: $update.showing) { UpdateSheet(testing: going > 0) }
         .alert("Test Lab", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
             Button("OK") { model.message = nil }
         } message: { Text(model.message ?? "") }

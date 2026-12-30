@@ -119,6 +119,50 @@ final class LabKitTests: XCTestCase {
         XCTAssertEqual(v(f("ECB"), ecb).verdict, .validated); XCTAssertEqual(v(f("ECB"), "{}").verdict, .notTested); XCTAssertTrue(v(f("ECB"), "{}").reason.contains("signed for development"))
         XCTAssertEqual(v(f("Missing FLAG_SECURE"), ecb).verdict, .notTested); XCTAssertEqual(v(f("k", "keychain:always"), #"{"trace":{"main_watched":true,"events":[{"kind":"keychain","flags":["always"],"at":["PayView.save"]}]}}"#).verdict, .validated)
     }
+    func testVersions() {
+        func v(_ s: String) -> AppVersion { AppVersion(s)! }
+        XCTAssertTrue(v("1.2.10") > v("1.2.9")); XCTAssertEqual(v("v1.0"), v("1.0.0")); XCTAssertFalse(v("1.0.0") > v("1.0"))
+        for b in ["", "x", "1..2", "1.2-beta", "-1", "1.2.3.4.5"] { XCTAssertNil(AppVersion(b), b) }
+    }
+    /// A whole update, with a stand-in for GitHub and for the signature
+    @MainActor func testUpdatesItself() async throws {
+        let dir = temp(), files = FileManager.default, id = "org.example.TestLab"
+        func make(_ version: String, _ id: String, at u: URL) throws {
+            try files.createDirectory(at: u.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleShortVersionString": version], format: .xml, options: 0).write(to: u.appendingPathComponent("Contents/Info.plist"))
+        }
+        let app = dir.appendingPathComponent("Apps/Test Lab.app"); try make("1.0.0", id, at: app)
+        func zipped(_ version: String, _ id: String) async throws -> Data {
+            let d = temp(); try make(version, id, at: d.appendingPathComponent("Test Lab.app"))
+            let r = await runProcess("/bin/sh", ["-c", "cd '\(d.path)' && if command -v zip >/dev/null; then zip -qr u.zip 'Test Lab.app'; else python3 -m zipfile -c u.zip 'Test Lab.app'; fi"]); XCTAssertTrue(r.ok, r.error)
+            return try Data(contentsOf: d.appendingPathComponent("u.zip"))
+        }
+        let sum: @Sendable (Data) -> String = { "h\($0.count)" }   // stands in for SHA-256
+        func updater(_ zip: Data, tag: String = "v1.1.0", signedAs: String = "1.1.0", claims: String? = nil) -> Updater {
+            let api = Data(#"{"tag_name":"\#(tag)","html_url":"https://github.com/x/y/releases/1","body":"What's new","assets":[{"name":"Test-Lab.zip","size":5,"browser_download_url":"https://github.com/z"},{"name":"Test-Lab.zip.json","size":5,"browser_download_url":"https://github.com/p"}]}"#.utf8)
+            let h = sum(zip), good = Updater.message(version: signedAs, sha256: h), proof = Data(#"{"version":"\#(claims ?? signedAs)","sha256":"\#(h)","signature":"\#(good.base64EncodedString())"}"#.utf8)
+            return Updater(app: app, current: AppVersion("1.0.0")!, bundleID: id, key: Data(count: 32), fetch: { u, _ in u == Updater.latest ? api : u.path == "/z" ? zip : proof }, verify: { s, m, _ in s == m }, hash: sum)
+        }
+        func fails(_ u: Updater, _ word: String) async {
+            do { let r = try await u.check(); _ = try await u.prepare(try XCTUnwrap(r)); XCTFail(word) } catch { XCTAssertTrue(error.localizedDescription.contains(word), "\(error.localizedDescription) / \(word)") }
+        }
+        let good = try await zipped("1.1.0", id), now = { try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")), format: nil) as? [String: String] }
+        let old = try await updater(good, tag: "v1.0.0").check(); XCTAssertNil(old)
+        await fails(updater(good, signedAs: "0.9.0", claims: "1.1.0"), "isn't signed"); await fails(updater(good, signedAs: "0.9.0"), "isn't signed")   // an old release passed off as a new one
+        var bad = updater(good); bad.hash = { _ in "other" }; await fails(bad, "doesn't match"); bad = updater(good); bad.verify = { _, _, _ in false }; await fails(bad, "isn't signed")
+        bad = updater(good); bad.inspect = { _ in "seal broken" }; await fails(bad, "seal broken")
+        await fails(updater(try await zipped("1.1.0", "org.other.App")), "different app"); await fails(updater(try await zipped("1.0.5", id)), "different app"); await fails(updater(Data("no zip".utf8)), "unpacked")
+        XCTAssertEqual(try now()?["CFBundleShortVersionString"], "1.0.0"); XCTAssertEqual(try files.contentsOfDirectory(atPath: app.deletingLastPathComponent().path), ["Test Lab.app"])   // nothing left behind
+        let u = updater(good), found = try await u.check(), r = try XCTUnwrap(found); XCTAssertEqual(r.notes, "What's new")
+        try u.install(try await u.prepare(r)); XCTAssertEqual(try now()?["CFBundleShortVersionString"], "1.1.0"); XCTAssertEqual(try files.contentsOfDirectory(atPath: app.deletingLastPathComponent().path), ["Test Lab.app"])
+        // Asking and not asking
+        let s = UserDefaults(suiteName: "t-" + UUID().uuidString)!, m = AppUpdate(updater: updater(good), current: "1.0.0", settings: s, quit: {})
+        await m.check(asked: false); XCTAssertEqual(m.release?.version.text, "1.1.0"); XCTAssertFalse(m.showing)
+        let again = AppUpdate(updater: updater(good), current: "1.0.0", settings: s, quit: {}); await again.check(asked: false); XCTAssertEqual(again.state, .idle)   // once a day
+        await again.check(asked: true); XCTAssertTrue(again.showing); XCTAssertNotNil(again.release)
+        XCTAssertNil(Updater(app: app, info: ["CFBundleShortVersionString": "1.0.0", "CFBundleIdentifier": id, "TLUpdateKey": ""]))
+        XCTAssertNil(AppRelease.read(Data(#"{"tag_name":"v2.0.0","html_url":"https://github.com/x","assets":[{"name":"Test-Lab.zip","browser_download_url":"https://evil.example/z"},{"name":"Test-Lab.zip.json","browser_download_url":"https://github.com/p"}]}"#.utf8)))
+    }
     func testReceivers() {
         let info = JSONValue.parse(#"{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]}"#)!, box = BoxFeatures(probe: true)
         func f(_ n: String) -> Finding { Finding(id: n, title: "Exported receiver \(n)", detail: "", severity: .low, source: "s", check: .exportedComponent) }

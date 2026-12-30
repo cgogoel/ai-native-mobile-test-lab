@@ -1,0 +1,71 @@
+# Publishes the Mac app when a version tag is pushed: git tag v1.2.3 && git push origin v1.2.3
+# Needs the secret TL_UPDATE_KEY (mac-app/new-update-key.sh makes it). With the Apple secrets below, the app is also
+# signed and notarized, so macOS opens it without a warning. Without them it still works, but macOS asks the first time.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: write
+jobs:
+  mac-app:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      HAS_APPLE_ID: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tag, the version and the key agree
+        env:
+          TL_UPDATE_KEY: ${{ secrets.TL_UPDATE_KEY }}
+        run: |
+          v=$(tr -d '[:space:]' < mac-app/VERSION)
+          [[ "$GITHUB_REF_NAME" == "v$v" ]] || { echo "::error::The tag is $GITHUB_REF_NAME, but mac-app/VERSION says $v"; exit 1; }
+          [[ -s mac-app/update-key.pub ]] || { echo "::error::mac-app/update-key.pub is missing. Run mac-app/new-update-key.sh on a Mac"; exit 1; }
+          [[ "$(swift mac-app/update-key.swift public)" == "$(tr -d '[:space:]' < mac-app/update-key.pub)" ]] || { echo "::error::The secret TL_UPDATE_KEY doesn't belong to mac-app/update-key.pub"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Test
+        run: cd mac-app && swift test
+      - name: Apple signing certificate
+        if: env.HAS_APPLE_ID == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          k="$RUNNER_TEMP/sign.keychain-db"; p=$(uuidgen)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$p" "$k"
+          security set-keychain-settings -lut 3600 "$k"
+          security unlock-keychain -p "$p" "$k"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -k "$k" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$p" "$k" >/dev/null
+          security list-keychains -d user -s "$k" login.keychain-db
+          id=$(security find-identity -v -p codesigning "$k" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -1)
+          [[ -n "$id" ]] || { echo "::error::APPLE_CERTIFICATE has no Developer ID Application identity"; exit 1; }
+          echo "SIGN_ID=$id" >> "$GITHUB_ENV"
+      - name: Build
+        run: bash mac-app/make-app.sh --release
+      - name: Notarize
+        if: env.HAS_APPLE_ID == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          cd mac-app
+          xcrun notarytool submit Test-Lab.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "Test Lab.app"
+          ditto -c -k --keepParent "Test Lab.app" Test-Lab.zip
+      - name: Sign the update
+        env:
+          TL_UPDATE_KEY: ${{ secrets.TL_UPDATE_KEY }}
+        run: cd mac-app && swift update-key.swift sign "$VERSION" Test-Lab.zip > Test-Lab.zip.json
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=docs/releases/$VERSION.md
+          [[ -s $notes ]] || { echo "Test Lab $VERSION" > "$RUNNER_TEMP/notes.md"; notes="$RUNNER_TEMP/notes.md"; }
+          gh release create "$GITHUB_REF_NAME" mac-app/Test-Lab.zip mac-app/Test-Lab.zip.json --title "Test Lab $VERSION" --notes-file "$notes" --verify-tag

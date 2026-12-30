@@ -9,3 +9,5 @@ mac-app/.build/
 mac-app/*.app/
 .build/
 *.app/
+mac-app/Test-Lab.zip
+mac-app/Test-Lab.zip.json
