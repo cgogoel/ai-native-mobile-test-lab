@@ -9,7 +9,8 @@ permissions:
   contents: write
 jobs:
   mac-app:
-    runs-on: macos-15
+    # Intel: GitHub runs short of Apple silicon Macs, and jobs then wait for hours. The app is built for both either way
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       HAS_APPLE_ID: ${{ secrets.APPLE_CERTIFICATE != '' }}

@@ -216,6 +216,7 @@ public enum Facts {
         if let only = f.fact?.onlyOn, f.check == .appFact, (only == "iPhone") == android {
             return out(.notTested, only == "iPhone" ? "This check needs an iPhone." : "This check needs an Android phone.", [])
         }
+        if f.check == .appFact, f.fact == .guardPermission { return guardedBy(f, a) }   // asks the phone, not the app's files
         guard let x = a["app_facts"]?["facts"] else { return out(.inconclusive, "The installed app's files couldn't be read. See the session for why.", []) }
         let app = "The installed app" + (x["version"]?.string.flatMap { $0.isEmpty ? nil : " (version \($0))" } ?? "")
         let answer = look(f)?["id"]?.string.flatMap { a["app_facts"]?["answers"]?[$0] }.flatMap { $0 == .null ? nil : $0 }
@@ -391,6 +392,7 @@ public enum Facts {
         guard let c = hits.first(where: { $0.exposed }) else {
             return out(hits.isEmpty ? .inconclusive : .notReproduced, hits.isEmpty ? "The finding doesn't name a component of the installed app." : "Other apps can't reach \(hits[0].name) at all.")
         }
+        if let o = Probes.withPermission(f, a, hits.filter(\.exposed)) { return o }
         guard let p = c.permission else { return out(.validated, "\(c.name) is open to other apps with no permission in front of it.") }
         switch info["permission_levels"]?[p]?.string {
         case "normal": return out(.validated, "\(c.name) is behind \(p), which Android gives to every app that asks for it.")

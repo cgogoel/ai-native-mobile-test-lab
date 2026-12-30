@@ -15,6 +15,8 @@ public struct BoxFeatures: Equatable, Sendable {
     public var screens = false
     /// Can watch an iPhone app that's signed for development.
     public var watchesPhone = false
+    /// Can build a probe that holds one permission.
+    public var permits = false
     /// Stops requests that would change something on a server.
     public var shield = false
     /// Reads a receiver's code before sending it anything.
@@ -34,6 +36,7 @@ public struct BoxFeatures: Equatable, Sendable {
         guarded = tools.contains { $0.name == "plant_entries" }
         screens = tools.first { $0.name == "start_trace" }?.description.contains("biometric") ?? false
         watchesPhone = tools.first { $0.name == "start_trace" }?.description.contains("iPhone app signed") ?? false
+        permits = tools.contains { $0.name == "probe_permission" }
         shield = tools.first { $0.name == "start_capture" }?.schema["properties"]?["protect_servers"] != nil
         receivers = tools.first { $0.name == "probe_app" }?.schema["properties"]?["careful"] != nil
         passing = tools.contains { $0.name == "pass_through" }
@@ -48,15 +51,17 @@ public struct BoxFeatures: Equatable, Sendable {
 /// The first try for each finding. A model can follow up with other parameters.
 public struct ProbeCall: Hashable, Sendable {
     public var op: String, component = "", uri = ""
+    /// Try it without the permission that guards it, and then holding that.
+    public var permitted = false
     /// For a redirect: the extras the code reads, and what each holds.
     public var keys: [String: String] = [:]
-    public var tool: String { op == "redirect" ? "probe_redirect" : "probe_app" }
+    public var tool: String { permitted ? "probe_permission" : op == "redirect" ? "probe_redirect" : "probe_app" }
     public func arguments(phone: String, app: String) -> [String: JSONValue] {
         var a: [String: JSONValue] = ["phone_name": .string(phone), "app_id": .string(app)]
-        if op == "redirect" { a["keys"] = .object(keys.mapValues { .string($0) }) } else { a["op"] = .string(op) }
+        if op == "redirect" { a["keys"] = .object(keys.mapValues { .string($0) }) } else if !permitted { a["op"] = .string(op) }
         if !component.isEmpty { a["component"] = .string(component) }
         if !uri.isEmpty { a["uri"] = .string(uri) }
-        if op == "broadcast" { a["careful"] = .bool(true) }   // the box reads the receiver's code first, and may decide against it
+        if op == "broadcast", !permitted { a["careful"] = .bool(true) }   // the box reads the receiver's code first, and may decide against it
         return a
     }
 }
@@ -170,25 +175,45 @@ public enum Probes {
     /// Names many apps use, for when the finding doesn't show the code.
     static let usualKeys = Dictionary(uniqueKeysWithValues: ["intent", "extra_intent", "target_intent", "next_intent", "forward_intent", "redirect", "android.intent.extra.INTENT"].map { ($0, "intent") })
 
-    static func plan(_ f: Finding, info: JSONValue, receivers: Bool = false) -> [ProbeCall] {
+    /// What `plan` may use.
+    public struct Means: Equatable, Sendable {
+        /// The app is watched with its dangerous calls stopped, and the person allowed crafted input.
+        public var receivers = false
+        /// The box can build a probe that holds the permission in front of a component.
+        public var permits = false
+        public init(receivers: Bool = false, permits: Bool = false) { self.receivers = receivers; self.permits = permits }
+    }
+    /// A permission an app can get, that another app defined. Android's own aren't tried, and one for the same developer only can't be had.
+    static func canHold(_ c: Component, _ info: JSONValue) -> Bool {
+        guard let p = c.permission, !["android.", "androidx.", "com.android.", "com.google.android."].contains(where: { p.hasPrefix($0) }) else { return false }
+        return ["normal", "dangerous", "unknown"].contains(info["permission_levels"]?[p]?.string ?? "")
+    }
+    /// The ordinary way to try a component.
+    private static func tries(_ c: Component, _ f: Finding, _ info: JSONValue, _ means: Means) -> [ProbeCall] {
+        var out: [ProbeCall]
+        switch c.kind {
+        case "activity", "service": out = [ProbeCall(op: c.kind, component: c.name)]
+        case "provider":
+            let names = c.authority.split(separator: ";").map(String.init)
+            let given = links(f, content: true).filter { u in names.contains { u.hasPrefix("content://\($0)/") || u == "content://\($0)" } }
+            out = given.isEmpty ? names.prefix(1).map { ProbeCall(op: "query", uri: "content://\($0)") } : given.prefix(3).map { ProbeCall(op: "query", uri: $0) }
+        case "receiver" where means.receivers: out = [ProbeCall(op: "broadcast", component: c.name)]
+        default: return []   // sending to a receiver can change the app's data
+        }
+        if means.permits, canHold(c, info) { for i in out.indices { out[i].permitted = true } }
+        return out
+    }
+    static func plan(_ f: Finding, info: JSONValue, means: Means = Means()) -> [ProbeCall] {
         switch f.check {
         case .intentRedirect:
             let keys = redirectKeys(f)
             return named(f, components(info)).filter { $0.exposed && $0.kind == "activity" }.prefix(3)
                 .map { ProbeCall(op: "redirect", component: $0.name, keys: keys.isEmpty ? usualKeys : keys) }
         case .deepLink: return deepLinks(f).prefix(3).map { ProbeCall(op: "deeplink", uri: $0) }
-        case .exportedComponent:
-            return named(f, components(info)).filter(\.exposed).flatMap { c -> [ProbeCall] in
-                switch c.kind {
-                case "activity", "service": return [ProbeCall(op: c.kind, component: c.name)]
-                case "provider":
-                    let names = c.authority.split(separator: ";").map(String.init)
-                    let given = links(f, content: true).filter { u in names.contains { u.hasPrefix("content://\($0)/") || u == "content://\($0)" } }
-                    return given.isEmpty ? names.prefix(1).map { ProbeCall(op: "query", uri: "content://\($0)") } : given.prefix(3).map { ProbeCall(op: "query", uri: $0) }
-                case "receiver" where receivers: return [ProbeCall(op: "broadcast", component: c.name)]
-                default: return []   // sending to a receiver can change the app's data
-                }
-            }
+        case .exportedComponent: return named(f, components(info)).filter(\.exposed).flatMap { tries($0, f, info, means) }
+        // A finding about the permission itself is only worth a try when it can be held
+        case .appFact where f.fact == .guardPermission && means.permits:
+            return named(f, components(info)).filter { $0.exposed && canHold($0, info) }.prefix(3).flatMap { tries($0, f, info, means) }
         default: return []
         }
     }
@@ -196,15 +221,14 @@ public enum Probes {
     /// do nothing until their welcome screens are done, and only then switch some components on.
     static func settled(_ c: ProbeCall, _ r: JSONValue) -> Bool {
         let s = r["status"]?.string
-        return c.op == "redirect" ? s == "redirected" : s == "reached" || s == "denied" || s == "not_sent"
+        return c.op == "redirect" ? s == "redirected" : ["reached", "denied", "not_sent", "not_possible", "no_permission_needed"].contains(s)
     }
-    static func again(_ findings: [Finding], info: JSONValue, tries: [(call: ProbeCall, result: JSONValue)], receivers: Bool = false) -> [ProbeCall] {
-        plan(findings, info: info, receivers: receivers).calls.filter { c in !tries.contains { $0.call == c && settled(c, $0.result) } }
+    static func again(_ findings: [Finding], info: JSONValue, tries: [(call: ProbeCall, result: JSONValue)], means: Means = Means()) -> [ProbeCall] {
+        plan(findings, info: info, means: means).calls.filter { c in !tries.contains { $0.call == c && settled(c, $0.result) } }
     }
-    /// `receivers`: the app is watched with its dangerous calls stopped, and the person allowed crafted input.
-    public static func plan(_ findings: [Finding], info: JSONValue, receivers: Bool = false) -> (calls: [ProbeCall], all: Int) {
+    public static func plan(_ findings: [Finding], info: JSONValue, means: Means = Means()) -> (calls: [ProbeCall], all: Int) {
         var out: [ProbeCall] = [], seen: Set<ProbeCall> = []
-        for c in findings.flatMap({ plan($0, info: info, receivers: receivers) }) where seen.insert(c).inserted { out.append(c) }
+        for c in findings.flatMap({ plan($0, info: info, means: means) }) where seen.insert(c).inserted { out.append(c) }
         return (Array(out.prefix(limit)), out.count)
     }
 
@@ -300,6 +324,7 @@ public enum Probes {
                 let newer = (mine.first?["android_sdk"]?.int ?? 0) >= 36 ? " Android 16 blocks many redirects by itself, so an older phone may show more." : ""
                 return out(.inconclusive, "\(list(exposed)) opened, but didn't pass on the intent it was given. It may need a signed-in account or another extra." + guessed + newer, mine.flatMap(files))
             }
+            if let o = withPermission(f, a, exposed) { return o }
             let reached = mine.filter { $0["status"]?.string == "reached" }
             if !reached.isEmpty {
                 let what = reached.map { p -> String in
@@ -333,6 +358,25 @@ public enum Probes {
         default: break
         }
         return out(.inconclusive, "The probe's answer didn't cover this.", ["probe/01-info.json"])
+    }
+    /// What a probe that held the permission in front of a component got. nil when that wasn't tried, or said nothing.
+    static func withPermission(_ f: Finding, _ a: JSONValue, _ exposed: [Component]) -> Outcome? {
+        let all = (a["permission_tries"]?.array ?? []).filter { p in
+            let c = p["request"]?["component"]?.string, u = p["request"]?["uri"]?.string ?? ""
+            return exposed.contains { h in h.name == c || h.authority.split(separator: ";").contains { u == "content://\($0)" || u.hasPrefix("content://\($0)/") } }
+        }
+        func pick(_ s: String) -> JSONValue? { all.first { $0["status"]?.string == s } }
+        guard let t = pick("reached") ?? pick("denied"), let name = t["permission"]?["name"]?.string else { return nil }
+        func out(_ v: Verdict, _ why: String) -> Outcome { Outcome(finding: f, verdict: v, reason: why, evidence: [t["file"]?.string, t["screenshot"]?.string].compactMap { $0 }) }
+        let what = t["request"]?["component"]?.string ?? t["request"]?["uri"]?.string ?? "the component"
+        guard t["status"]?.string == "reached" else { return out(.notReproduced, "The probe was refused \(what) without \(name), and also when it held it. So something besides the permission keeps other apps out.") }
+        let start = "The probe was refused \(what) without \(name), and got in when it held it.", harm = " This shows it can be reached, not how much harm that does."
+        let about = f.fact == .guardPermission || claimsExposure(f)
+        switch t["permission"]?["level"]?.string {
+        case "dangerous": return out(.partial, start + " An app can get that permission, but only if the person allows it." + (about ? harm : ""))
+        case "unknown": return out(about ? .validated : .partial, start + " No app on this phone defined it, so the probe did, as any app could. That works as long as the app that should define it isn't installed." + (about ? harm : " The flaw this finding describes wasn't shown."))
+        default: return out(about ? .validated : .partial, start + " Android gives that permission to every app that asks for it, so it keeps nobody out." + (about ? harm : " The flaw this finding describes wasn't shown."))
+        }
     }
     private static func list(_ c: [Component]) -> String { c.prefix(3).map(\.name).joined(separator: ", ") + (c.count > 3 ? " and \(c.count - 3) more" : "") }
 }

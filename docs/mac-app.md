@@ -326,6 +326,22 @@ review, then `bootstrap.sh` again.
   such as column names and row counts, not the values.
 - "Validated" means the component can be reached. It doesn't say how serious that is.
 
+### Behind a permission
+
+Some exposed components ask for a permission. Whether that keeps other apps out depends on how the permission was defined, so
+the box tries it: first from the probe app, which has no permissions, then from a second one built to ask for exactly that permission.
+
+| How it's defined | What happens |
+|---|---|
+| `normal` | Android gives it to any app that asks. If the second try gets in, the permission keeps nobody out |
+| `dangerous` | The box allows it, as a person would by tapping Allow. That condition is part of the result |
+| By nothing on the phone, often a typo or an app that isn't installed | The second probe defines it itself, as any app could |
+| `signature` | Only apps from the same developer or the system can hold it. Nothing is tried, and it counts as working |
+
+- Only permissions defined by apps are tried, never Android's or Google's own.
+- Content providers are only read. A receiver still gets nothing unless its code was read and found harmless.
+- The second probe is removed right after each try. If it stayed, Android could refuse to install the app that really defines the permission.
+
 ## Other gaps on the box
 
 | Feature | Today | Needed |

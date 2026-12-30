@@ -39,6 +39,8 @@ enforce the lab's safety rules and always clean up.
   receiver's code before deciding, or ask first. "reached" shows
   access, not how serious it is. `probe_redirect` tries whether an exposed screen opens
   an intent it's handed.
+- For a component behind a permission that an app defined, `probe_permission` tries it without that
+  permission and then holding it. Android's own permissions aren't tried.
 - `app_facts` reads what the installed app declares (network settings, permissions, links,
   versions) from its own files. It also needs a running capture for that app.
 - Requests that would delete, buy, pay, sign up or change something on a server are stopped at the box

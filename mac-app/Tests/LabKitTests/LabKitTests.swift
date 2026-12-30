@@ -163,16 +163,63 @@ final class LabKitTests: XCTestCase {
         XCTAssertNil(Updater(app: app, info: ["CFBundleShortVersionString": "1.0.0", "CFBundleIdentifier": id, "TLUpdateKey": ""]))
         XCTAssertNil(AppRelease.read(Data(#"{"tag_name":"v2.0.0","html_url":"https://github.com/x","assets":[{"name":"Test-Lab.zip","browser_download_url":"https://evil.example/z"},{"name":"Test-Lab.zip.json","browser_download_url":"https://github.com/p"}]}"#.utf8)))
     }
+    func testPermissionProbe() {
+        let i = #"{"exposed":[{"kind":"activity","name":"com.x.Norm","permission":"com.x.NORMAL"},{"kind":"service","name":"com.x.Sig","permission":"com.x.SIG"},{"kind":"provider","name":"com.x.Prov","authority":"com.x.a","permission":"com.x.TYPO"},{"kind":"activity","name":"com.x.Own","permission":"android.permission.DUMP"}],"permission_levels":{"com.x.NORMAL":"normal","com.x.SIG":"signature","com.x.TYPO":"unknown","android.permission.DUMP":"normal"}}"#
+        let info = JSONValue.parse(i)!, on = Probes.Means(permits: true), box = BoxFeatures(probe: true, facts: true)
+        func f(_ n: String, _ t: String = "Exported component") -> Finding { Finding(id: n, title: "\(t) \(n)", detail: "", severity: .low, source: "s", check: .exportedComponent) }
+        func call(_ n: String, _ m: Probes.Means) -> ProbeCall? { Probes.plan([f(n)], info: info, means: m).calls.first }
+        XCTAssertEqual(call("com.x.Norm", on)?.tool, "probe_permission"); XCTAssertEqual(call("com.x.Norm", .init())?.tool, "probe_app")   // an older box
+        XCTAssertEqual(call("com.x.Prov", on)?.arguments(phone: "p", app: "com.x"), ["phone_name": .string("p"), "app_id": .string("com.x"), "uri": .string("content://com.x.a")])
+        for n in ["com.x.Sig", "com.x.Own"] { XCTAssertEqual(call(n, on)?.tool, "probe_app", n) }
+        var g = f("com.x.Norm", "Weak permission on"); g.check = .appFact; g.fact = .guardPermission
+        XCTAssertEqual(Probes.plan([g], info: info, means: on).calls.count, 1); XCTAssertTrue(Probes.plan([g], info: info).calls.isEmpty)
+        func v(_ x: Finding, _ status: String, _ level: String) -> Outcome {
+            Judge.judge(x, analysis: JSONValue.parse(#"{"app_info":\#(i),"probes":[{"request":{"op":"activity","component":"com.x.Norm"},"status":"denied","file":"probe/02.json"}],"permission_tries":[{"permission":{"name":"com.x.NORMAL","level":"\#(level)"},"request":{"op":"activity","component":"com.x.Norm"},"status":"\#(status)","file":"probe/03.json"}]}"#)!, android: true, box: box)
+        }
+        XCTAssertEqual(v(f("com.x.Norm"), "reached", "normal").verdict, .validated); XCTAssertEqual(v(f("com.x.Norm"), "reached", "normal").evidence, ["probe/03.json"]); XCTAssertEqual(v(f("com.x.Norm"), "reached", "unknown").verdict, .validated)
+        XCTAssertEqual(v(f("com.x.Norm"), "reached", "dangerous").verdict, .partial); XCTAssertEqual(v(f("com.x.Norm"), "denied", "normal").verdict, .notReproduced); XCTAssertEqual(v(f("com.x.Norm", "SQL injection in"), "reached", "normal").verdict, .partial)
+        XCTAssertEqual(v(f("com.x.Norm"), "not_possible", "signature").verdict, .partial)   // nothing was tried, so it goes by the level as before
+        XCTAssertEqual(v(g, "reached", "normal").verdict, .validated); XCTAssertTrue(v(g, "reached", "normal").reason.contains("refused")); XCTAssertEqual(v(g, "denied", "normal").verdict, .notReproduced)
+    }
+    /// The files a person gets: whole, readable, and good for importing again
+    @MainActor func testExportsAttackPaths() async throws {
+        let dir = temp(); try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func run(_ m: AttackMap, _ v: (Int) -> Verdict) -> RunRecord {
+            var r = RunRecord(kind: .validation, label: "Path <test> & more", app: m.app, phone: "pixel", driver: "You", prompt: "")
+            r.outcomes = m.pieces.enumerated().map { Outcome(finding: $1.finding, verdict: v($0), reason: "Seen <b>here</b> & \"there\" | `x` *y*", evidence: ["traffic.har", "probe/02|a.json"]) }; return r
+        }
+        var bad = AttackMap.example   // text that would break each format if it weren't escaped
+        bad.title = "Sh<op> & \"Co\" | `x`"; bad.version = "1.0"
+        for i in bad.nodes.indices { bad.nodes[i].title += [" <script>alert(1)</script>", " a|b \"q\"", " \u{1}]) end;", " 商店の支払い画面を開く長い名前の弱点です"][i % 4] }
+        for i in bad.pieces.indices { bad.pieces[i].condition += " </script><!-- ]]> \u{0} *x* [a](b) | c\nnext line"; bad.pieces[i].title += " | <i>" }
+        for i in bad.chains.indices { bad.chains[i].title += " <x> | y" }
+        for (name, m, r) in [("example", AttackMap.example, run(.example) { $0 % 3 == 0 ? .partial : .validated }), ("valid", AttackMap.example, run(.example) { _ in .validated }), ("bad", bad, run(bad) { Verdict.allCases[$0 % 5] })] {
+            let s = PathState(m, runs: [r]), x = PathExport(s, runs: [r]); XCTAssertEqual(x.files.map { ($0.name as NSString).pathExtension }, ["html", "md", "svg"])
+            if let out = ProcessInfo.processInfo.environment["EXPORT_DIR"] { for f in x.files { try f.data.write(to: URL(fileURLWithPath: out).appendingPathComponent(name + "." + (f.name as NSString).pathExtension)) } }
+            XCTAssertFalse(x.html.contains("<script>alert")); XCTAssertEqual(x.html.components(separatedBy: "</script>").count, 2); XCTAssertTrue(x.html.contains("Validated")); XCTAssertTrue(x.html.contains("<svg "))
+            var same = m; same.files = []; let back = try XCTUnwrap(PathExport.embedded(x.files[0].data)); XCTAssertEqual(back.nodes, same.nodes); XCTAssertEqual(back.pieces, same.pieces); XCTAssertEqual(back.chains, same.chains); XCTAssertEqual(back.id, m.id)
+            // Read as an ordinary report, the Markdown gives the same graph and paths
+            let md = try AttackMap.read(x.files[1].data, fileName: "x.md"); XCTAssertEqual(md.nodes.count, m.nodes.count); XCTAssertEqual(md.edges.count, m.edges.count); XCTAssertEqual(Set(md.chains.map(\.id)), Set(m.chains.map(\.id))); XCTAssertEqual(md.pieces.count, m.pieces.count)
+            XCTAssertEqual(md.app, m.app); XCTAssertEqual(PathExport.origin(x.files[1].data), m.id)
+        }
+        XCTAssertEqual(PathExport.wrap("com.example.a.very.long.class.name.that.goes.on.and.on.Forever", 160, lines: 2).count, 2); XCTAssertEqual(PathExport.wrap("", 100, lines: 2), []); XCTAssertEqual(PathExport.wrap("Short", 100, lines: 2), ["Short"])
+        let a = await connected(DemoTransport(delay: 0.01)), b = await connected(DemoTransport(delay: 0.01)); a.save(.example)
+        let one = try XCTUnwrap(a.export(.example, to: dir)), two = try XCTUnwrap(a.export(.example, to: dir)); XCTAssertNotEqual(one, two); XCTAssertNil(a.message)
+        let files = try FileManager.default.contentsOfDirectory(at: one, includingPropertiesForKeys: nil); XCTAssertEqual(files.count, 3)
+        // Both files of an export are one map, on another Mac and on this one
+        let id = await b.importPaths(files.filter { $0.pathExtension != "svg" }); XCTAssertEqual(id, AttackMap.example.id); XCTAssertEqual(b.maps.count, 1); XCTAssertNil(b.message); XCTAssertEqual(b.maps[0].pieces, AttackMap.example.pieces)
+        await a.importPaths(files.filter { $0.pathExtension == "md" }); XCTAssertEqual(a.maps.count, 1)
+    }
     func testReceivers() {
         let info = JSONValue.parse(#"{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]}"#)!, box = BoxFeatures(probe: true)
         func f(_ n: String) -> Finding { Finding(id: n, title: "Exported receiver \(n)", detail: "", severity: .low, source: "s", check: .exportedComponent) }
         XCTAssertTrue(Probes.aboutReceiver(f("com.x.ShowReceiver"))); XCTAssertTrue(Probes.plan([f("com.x.ShowReceiver")], info: info).calls.isEmpty)
-        let c = Probes.plan([f("com.x.ShowReceiver"), f("com.x.WipeReceiver")], info: info, receivers: true).calls
+        let c = Probes.plan([f("com.x.ShowReceiver"), f("com.x.WipeReceiver")], info: info, means: .init(receivers: true)).calls
         XCTAssertEqual(c.map(\.op), ["broadcast", "broadcast"]); XCTAssertEqual(c[0].arguments(phone: "p", app: "com.x")["careful"], .bool(true))
         let a = JSONValue.parse(#"{"app_info":{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]},"probes":[{"request":{"op":"broadcast","component":"com.x.ShowReceiver"},"status":"reached","file":"probe/02.json"},{"request":{"op":"broadcast","component":"com.x.WipeReceiver"},"status":"not_sent","why":["its code changes its database"],"file":"probe/03.json"}]}"#)!
         XCTAssertEqual(Judge.judge(f("com.x.ShowReceiver"), analysis: a, android: true, box: box).verdict, .validated)
         let w = Judge.judge(f("com.x.WipeReceiver"), analysis: a, android: true, box: box); XCTAssertEqual(w.verdict, .inconclusive); XCTAssertTrue(w.reason.contains("changes its database"))
-        XCTAssertTrue(Probes.again([f("com.x.WipeReceiver")], info: info, tries: [(ProbeCall(op: "broadcast", component: "com.x.WipeReceiver"), a["probes"]!.array![1])], receivers: true).isEmpty)
+        XCTAssertTrue(Probes.again([f("com.x.WipeReceiver")], info: info, tries: [(ProbeCall(op: "broadcast", component: "com.x.WipeReceiver"), a["probes"]!.array![1])], means: .init(receivers: true)).isEmpty)
     }
     func testWhoseTraffic() {
         var f = Finding(id: "a", title: "x", detail: "", severity: .high, source: "x"); f.hosts = ["h.com"]
@@ -648,7 +695,7 @@ final class LabKitTests: XCTestCase {
         let asked = demo.log.filter { $0.contains("claude -p") }; XCTAssertEqual(asked.count, 2)
         XCTAssertTrue(asked[0].contains("mcp__lab__ui_tree")); XCTAssertFalse(asked[0].contains("mcp__lab__app_file_overview"))   // may only read the app
         let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        m.export(m.maps[0], to: out); m.export(m.maps[0], to: out); XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 4)
+        m.export(m.maps[0], to: out); m.export(m.maps[0], to: out); XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 2)   // a folder each
     }
     @MainActor func testBotdev() async throws {
         XCTAssertEqual(LocalServer.sizes(memory: 64 << 30), [16, 24, 32, 48, 64]); XCTAssertEqual(LocalServer.arguments(size: 64, port: 8080), ["run", "64gb"]); XCTAssertEqual(LocalServer.arguments(size: nil, port: 9000, preview: true), ["run", "--port", "9000", "--dry-run"])

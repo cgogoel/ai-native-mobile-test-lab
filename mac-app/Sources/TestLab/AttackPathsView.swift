@@ -82,9 +82,10 @@ struct AttackPathsView: View {
                     ForEach(model.maps) { Text($0.version.isEmpty ? $0.title : "\($0.title) \($0.version)").tag($0.id) }
                 }.labelsHidden()
                 HStack { Button("Generate…") { generating = true }; Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
-                Button("Save a Copy to Downloads") { model.export(s.map) }.controlSize(.small)
+                Button("Export Report") { if let u = model.export(s.map) { NSWorkspace.shared.activateFileViewerSelecting([u]) } }.controlSize(.small)
+                    .help("Saves a web page, Markdown and a scalable picture (SVG) with the results so far, in Downloads.")
                 if let m = s.map.made { Text("Written by \(m.model) in \(m.metrics.summary). \(m.unseen) of \(m.weaknesses) weaknesses have evidence that isn't in its input.").font(.callout).foregroundStyle(.secondary) }
-                if s.map.files.count < 2, s.map.files.first?.name.lowercased().hasSuffix(".json") != true { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
+                if s.map.files.count == 1, s.map.files.first?.name.lowercased().hasSuffix(".json") != true { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
             }.padding(12)
             Divider()
             List(selection: Binding<String?>(get: { chain ?? "all" }, set: { pick($0 == "all" ? nil : $0) })) {

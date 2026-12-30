@@ -53,6 +53,7 @@ import handoffs
 import observe
 import owners
 import passthrough
+import permit
 
 HOME = Path.home()
 LAB = Path(os.environ.get("LAB_DIR", HOME / "lab"))
@@ -553,6 +554,10 @@ def analyse(d: Path, top: int = 40) -> dict[str, Any]:
         if one.get("result", {}).get("op") == "info":
             res["app_info"] = info_summary(one["result"])
             seen_on.append({c["name"] for c in one["result"].get("components", []) if not c.get("off")})
+        elif one.get("permission"):
+            # Kept apart from the ordinary probe's, which show what an app without any permission can do
+            res.setdefault("permission_tries", []).append({"permission": one["permission"], "request": one.get("request", {}), "file": f"probe/{f.name}",
+                                                           "screenshot": one.get("screenshot"), **without_values(one.get("result", {}))})
         else:
             probes.append({"request": one.get("request", {}), "file": f"probe/{f.name}", "screenshot": one.get("screenshot"),
                            **without_values(one.get("result", {}))})
@@ -876,6 +881,7 @@ def start_capture(phone_name: str, label: str, app_id: str | None = None, record
         args.append("--record")
     if p["type"] == "android":  # left on by hand, or by a test that was cut off
         try:
+            permit_off(p)
             if adb(p, "shell", "pidof", "frida-server", timeout=15, check=False).strip():
                 run(["phonectl", "frida", phone_name, "--stop"], timeout=30, check=False)
         except (LabError, subprocess.TimeoutExpired):
@@ -979,7 +985,7 @@ def list_apps(phone_name: str, filter_text: str = "") -> list[str]:
         except json.JSONDecodeError:
             ids = re.findall(r'"([A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)"\s*:', out)
     ids = sorted(i for i in ids if i and filter_text.lower() in i.lower())
-    return [i for i in ids if i != PROBE_ID]
+    return [i for i in ids if i not in (PROBE_ID, permit.ID)]
 
 
 # ---------------------------------------------------------------- phone settings
@@ -1077,7 +1083,7 @@ def uninstall_app(phone_name: str, app_id: str) -> dict[str, Any]:
     check_app_id(app_id)
     if active_run(phone_name):
         raise LabError(f"{phone_name} is still capturing - call stop_capture first")
-    lab = {PROBE_ID, *(x["wda_bundle"] for x in phones().values() if x.get("wda_bundle"))}
+    lab = {PROBE_ID, permit.ID, *(x["wda_bundle"] for x in phones().values() if x.get("wda_bundle"))}
     if app_id in lab or app_id in PROTECTED_APPS or app_id.startswith((*PROTECTED_PREFIXES, "com.apple.")):
         raise LabError(f"{app_id} is lab or system tooling and can't be removed")
     if app_id not in list_apps(phone_name):
@@ -1179,7 +1185,7 @@ def probe_target(p: dict[str, Any], app_id: str) -> Path:
     if about and about != app_id:
         raise LabError(f"this run is about {about}, so only {about} can be probed")
     installed = set(list_apps(p["name"]))
-    if app_id not in installed or app_id in PROTECTED_APPS or app_id == PROBE_ID:
+    if app_id not in installed or app_id in PROTECTED_APPS or app_id in (PROBE_ID, permit.ID):
         raise LabError(f"{app_id} isn't an installed third-party app")
     return folder
 
@@ -1200,13 +1206,15 @@ def probe_install(p: dict[str, Any]) -> None:
     adb(p, "shell", f"echo {want} > {mark}")
 
 
-def probe_run(p: dict[str, Any], folder: Path, spec: dict[str, Any]) -> dict[str, Any]:
-    probe_install(p)
+def probe_run(p: dict[str, Any], folder: Path, spec: dict[str, Any], held: dict[str, Any] | None = None) -> dict[str, Any]:
+    """`held`: run it from the permission probe, which has to be installed, and note which permission that has."""
+    if not held:
+        probe_install(p)
     out_dir = folder / "probe"
     out_dir.mkdir(exist_ok=True)
     stem = f"{len(list(out_dir.glob('*.json'))) + 1:02d}-{spec['op']}"
     b64 = base64.b64encode(json.dumps(spec).encode()).decode()
-    proc = subprocess.Popen(["adb", "-s", p["serial"], "shell", "am", "instrument", "-w", "-r", "-e", "spec", b64, f"{PROBE_ID}/.Probe"],
+    proc = subprocess.Popen(["adb", "-s", p["serial"], "shell", "am", "instrument", "-w", "-r", "-e", "spec", b64, f"{permit.ID if held else PROBE_ID}/{PROBE_ID}.Probe"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     killer = threading.Timer(60, proc.kill)
     killer.start()
@@ -1240,7 +1248,7 @@ def probe_run(p: dict[str, Any], folder: Path, spec: dict[str, Any]) -> dict[str
         result["decoy_came_back"] = f"LABTEST-{token}" in back
     spec = {k: v for k, v in spec.items() if k != "data"}
     (out_dir / f"{stem}.json").write_text(json.dumps(
-        {"time": datetime.now().isoformat(timespec="seconds"), "request": spec, "result": result, "screenshot": shot}, indent=2))
+        {"time": datetime.now().isoformat(timespec="seconds"), "request": spec, "result": result, "screenshot": shot, **({"permission": held} if held else {})}, indent=2))
     return {"file": f"probe/{stem}.json", "screenshot": shot, **result}
 
 
@@ -1536,6 +1544,105 @@ def probe_app(
         return without_values(probe_run(p, folder, spec))
 
 
+def permit_off(p: dict[str, Any], folder: Path | None = None) -> None:
+    """Take the permission probe off the phone. Left there, it could keep the app that owns a permission from installing."""
+    if adb(p, "shell", "pm", "path", permit.ID, timeout=20, check=False).strip():
+        adb(p, "uninstall", permit.ID, timeout=60, check=False)
+
+
+@mcp.tool()
+def probe_permission(
+    phone_name: str,
+    app_id: str,
+    component: str = "",
+    uri: str = "",
+    action: str = "",
+    extras: dict[str, str | int | bool] | None = None,
+) -> dict[str, Any]:
+    """Android: for a component behind a permission that an app defined. Tries it twice from a separate app: without the
+    permission, then holding it. That shows whether the permission keeps other apps out. Give component (a full class
+    name from probe_info), or uri (content://...) for a content provider, which is only read. The second app is built for this
+    one permission and removed again afterwards.
+
+    status: "reached" (it got in with the permission), "denied" (refused even so), "not_possible" (only apps signed by the same
+    developer or the system can hold it, so it does its job), "no_permission_needed" (it got in without), "not_sent" (a
+    receiver whose code isn't safe to set off) or "error". permission.level says how hard it is to get: "normal" is given to
+    any app that asks, "dangerous" has to be allowed by the person, and "unknown" is defined by nothing on this phone, so any app
+    can define it and hold it. Android's own permissions aren't tried. Needs a running capture for the same app."""
+    p = phone(phone_name, "android")
+    folder = probe_target(p, app_id)
+    if bool(component) == bool(uri):
+        raise LabError("give either component or uri")
+    if component.startswith("."):
+        component = app_id + component
+    if component and not COMPONENT.match(component):
+        raise LabError("component must be a full class name from probe_info")
+    m = re.match(r"^content://([\w.-]+)(/\S*)?$", uri) if uri else None
+    if uri and (not m or len(uri) > 1000):
+        raise LabError("uri must be a content:// address of at most 1000 characters")
+    if action and not re.match(r"^[\w.$-]{1,200}$", action):
+        raise LabError("action must be a plain name such as com.example.SHARE")
+    if extras and (len(extras) > 10 or any(len(k) > 200 or len(str(v)) > 500 for k, v in extras.items())):
+        raise LabError("at most 10 extras of up to 500 characters")
+    with lock(phone_name):
+        info = probe_run(p, folder, {"op": "info", "app": app_id})
+        row = next((c for c in info.get("components", []) if (c["name"] == component if component else c["kind"] == "provider" and m and m[1] in str(c.get("authority", "")).split(";"))), None)
+        if not row or not row.get("exported"):
+            raise LabError("the app has no such component that other apps can reach")
+        if row.get("off"):
+            raise LabError("the app has it switched off, so there's nothing to try")
+        if row["kind"] == "provider" and not uri:
+            raise LabError("for a content provider, give uri")
+        name = row.get("permission")
+        if not name:
+            raise LabError("no permission guards it. Use probe_app")
+        level = info.get("permission_levels", {}).get(name, "unknown")
+        why = permit.refuse(name)
+        if why:
+            raise LabError(why)
+        held = {"name": name, "level": level, "defined_by_probe": level == "unknown"}
+        spec: dict[str, Any] = {"op": {"activity": "activity", "service": "service", "receiver": "broadcast", "provider": "query"}[row["kind"]], "app": app_id}
+        spec |= {k: v for k, v in (("component", component), ("uri", uri), ("action", action), ("extras", extras if row["kind"] in ("activity", "receiver") else None)) if v}
+
+        def record(status: str, **more: Any) -> dict[str, Any]:
+            stem = f"{len(list((folder / 'probe').glob('*.json'))) + 1:02d}-permission"
+            res = {"op": spec["op"], "status": status, **more}
+            (folder / "probe" / f"{stem}.json").write_text(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "request": spec, "result": res, "screenshot": None, "permission": held}, indent=2))
+            return {"permission": held, "file": f"probe/{stem}.json", **res}
+
+        if level == "signature":
+            return record("not_possible")
+        if spec["op"] == "broadcast":
+            unsafe = careful_broadcast(p, app_id, folder, spec)
+            if unsafe:
+                return record("not_sent", why=unsafe)
+        without = without_values(probe_run(p, folder, dict(spec)))
+        if without.get("status") == "reached":
+            return {"permission": held, "without": without, "status": "no_permission_needed"}
+        if without.get("status") != "denied":
+            return {"permission": held, "without": without, "status": "error", "error": without.get("error", "the try without the permission showed nothing")}
+        try:
+            permit_off(p)
+            with tempfile.TemporaryDirectory() as t:
+                apk = Path(t) / "permit.apk"
+                try:
+                    permit.build(PROBE_APK, name, level == "unknown", LAB / "permit-key.p12", apk)
+                except ValueError as e:
+                    raise LabError(str(e)) from None
+                r = run(["adb", "-s", p["serial"], "install", str(apk)], timeout=120, check=False)
+            if r.returncode or "Success" not in r.stdout:
+                return record("error", error="the permission probe couldn't be installed: " + (r.stderr + r.stdout).strip()[-200:])
+            if level == "dangerous":  # what tapping Allow does
+                adb(p, "shell", "pm", "grant", permit.ID, name, timeout=20, check=False)
+            has = adb(p, "shell", "dumpsys", "package", permit.ID, timeout=30, check=False)
+            held["granted"] = bool(re.search(rf"^\s*{re.escape(name)}: granted=true", has, re.M))
+            if not held["granted"]:
+                return record("error", error="Android didn't give the probe the permission")
+            return {"permission": held, "without": without, **without_values(probe_run(p, folder, spec, held))}
+        finally:
+            permit_off(p)
+
+
 def careful_broadcast(p: dict[str, Any], app_id: str, folder: Path, spec: dict[str, Any]) -> list[str]:
     """Why this receiver shouldn't be sent anything. Empty when it's fine: then `spec` has the action it answers to, and
     markers under the names its code reads."""
@@ -1733,7 +1840,7 @@ def guard_off(p: dict[str, Any], folder: Path | None) -> None:
 
 def clean_up(p: dict[str, Any], folder: Path | None) -> None:
     """Take away what the test put on the phone, each on its own: one that fails mustn't keep the others."""
-    for step in (guard_off, unplant, remove_entries):
+    for step in (guard_off, unplant, remove_entries, permit_off):
         try:
             step(p, folder)
         except (LabError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):

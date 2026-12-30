@@ -122,3 +122,16 @@ A finding that no chain uses isn't shown. If one is a way in by itself, give it 
 ## Something to try it on
 
 [reference-apps](../reference-apps/README.md) has an Android and an iPhone app made for this, with routes that work and routes that don't.
+
+## Exporting
+
+**Export Report** on the Attack Paths page saves a folder in Downloads with three files that say the same:
+
+| File | For |
+|---|---|
+| `.html` | Reading and sharing. It opens in any browser and needs nothing else. Test Lab can import it again, with every detail |
+| `.md` | GitHub, wikis and editors. The graph is in it as Mermaid, and as a link to the picture |
+| `.svg` | Slides and documents. The graph as a picture that stays sharp at any size |
+
+They hold the results as they are at that moment. Importing one gives you the paths, not the results: those stay with the
+tests they came from. The files hold what the report says about the app, so share them as you would the report.

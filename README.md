@@ -225,6 +225,7 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | `scripts/phonectl` | Power phones on/off (hard via uhubctl, or soft "park"), screenshots, Frida |
 | `scripts/capturectl` | Per-phone capture runs: mitmproxy + PCAP, in access-point or WireGuard mode |
 | `scripts/setup-wifi-ap.sh`, `scripts/lab-ap-ctl` | Isolated Wi-Fi access point for the phones, and the root helper captures use |
+| `mcp/permit.py` | Builds a probe app that holds one permission, to test what that permission protects |
 | `mcp/shield.py` | Stops requests that would change something on a server |
 | `mcp/owners.py` | Notes which app each of an Android phone's connections belongs to |
 | `mcp/trace-ios.js` | Watches an iPhone app that's signed for development |
@@ -249,7 +250,7 @@ Each phone has its own port on the hub, so the box can turn one on without the o
 | Apps | `list_apps`, `launch_app`, `stop_app`, `reset_app`, `reset_safari`, `ensure_app`, `uninstall_app`, `open_url` |
 | The screen | `screenshot`, `ui_tree`, `screenshot_marked` + `tap_element` (numbered boxes, so a model picks a number instead of coordinates), `tap`, `tap_text`, `type_text`, `press_key`, `swipe`, `dismiss_dialogs` (declines permission prompts), `wait` |
 | Pages in Chrome (Android) | `web_page`, `web_links`, `web_click` |
-| Trying the app from outside (Android) | `probe_info`, `probe_app`, `probe_redirect`, `probe_document` |
+| Trying the app from outside (Android) | `probe_info`, `probe_app`, `probe_permission`, `probe_redirect`, `probe_document` |
 | Apps that refuse the certificate | `pass_through` |
 | Changing replies and planting markers | `alter_replies`, `test_page`, `plant_file`, `plant_entries` |
 | Watching the app (rooted Android) | `start_trace`, `loaded_code` |
