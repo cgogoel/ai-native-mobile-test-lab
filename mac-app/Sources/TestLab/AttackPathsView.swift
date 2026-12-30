@@ -83,7 +83,7 @@ struct AttackPathsView: View {
                 }.labelsHidden()
                 HStack { Button("Generate…") { generating = true }; Button("Import…") { importing = true }; Button("Remove…") { removing = true } }.controlSize(.small)
                 Button("Export Report") { if let u = model.export(s.map) { NSWorkspace.shared.activateFileViewerSelecting([u]) } }.controlSize(.small)
-                    .help("Saves a web page, Markdown and a scalable picture (SVG) with the results so far, in Downloads.")
+                    .help("Saves a web page, Markdown, a scalable picture (SVG) and JSON with the results so far, in Downloads. Import the JSON to get it all back.")
                 if let m = s.map.made { Text("Written by \(m.model) in \(m.metrics.summary). \(m.unseen) of \(m.weaknesses) weaknesses have evidence that isn't in its input.").font(.callout).foregroundStyle(.secondary) }
                 if s.map.files.count == 1, s.map.files.first?.name.lowercased().hasSuffix(".json") != true { Text("Import the triage page too, so tests know which hosts and code to look for.").font(.callout).foregroundStyle(.secondary) }
             }.padding(12)
@@ -290,6 +290,7 @@ struct PieceRow: View {
                     HStack(spacing: 10) {
                         ForEach(r.evidence, id: \.self) { Text($0).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary) }
                         if let id = r.run, let run = model.runs.first(where: { $0.id == id }) { Button("Open Test") { nav.run = run.id; nav.page = .results }.controlSize(.small) }
+                        else if let from = r.from { Text("Imported. \(from)").font(.caption).foregroundStyle(.secondary) }
                     }
                 }
                 DisclosureGroup("Details", isExpanded: $open) { details.padding(.top, 6) }.font(.callout)

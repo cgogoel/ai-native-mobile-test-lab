@@ -58,6 +58,13 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
     public var added = Date()
     /// Only for a report a model wrote here.
     public var made: Made?
+    /// Results that came with an imported report. Tests and decisions made on this Mac count before them.
+    public var brought: [String: PathState.Result]?
+    /// Adds results from another copy of the same report. The newer of two counts.
+    mutating func bring(_ new: [String: PathState.Result]?) {
+        guard let new, !new.isEmpty else { return }
+        brought = (brought ?? [:]).merging(new) { a, b in (b.date ?? .distantPast) > (a.date ?? .distantPast) ? b : a }
+    }
 
     public func node(_ id: String) -> Node? { nodes.first { $0.id == id } }
     public func chain(_ id: String?) -> Chain? { chains.first { $0.id == id } }
@@ -82,11 +89,13 @@ public struct AttackMap: Codable, Equatable, Identifiable, Sendable {
 
 /// What tests have shown about a map, and what that makes of each path.
 public struct PathState: Equatable, Sendable {
-    public struct Result: Equatable, Sendable {
+    public struct Result: Codable, Equatable, Sendable {
         public var verdict: Verdict, reason: String
         public var evidence: [String] = []
         public var run: UUID?, date: Date?
         public var byHand = false
+        /// The test's name, for a result that came with an imported report.
+        public var from: String?
     }
     public enum Standing: Equatable, Sendable {
         /// Every weakness and hand-off on the way was validated.
@@ -119,6 +128,10 @@ public struct PathState: Equatable, Sendable {
                 guard let old = results[id] else { results[id] = new; continue }
                 if Self.weight(old.verdict) == 0 && Self.weight(new.verdict) > 0 || old.verdict == .notTested && new.verdict != .notTested { results[id] = new }
             }
+        }
+        for (id, b) in map.brought ?? [:] {
+            guard let own = results[id] else { results[id] = b; continue }
+            if Self.weight(own.verdict) == 0 && Self.weight(b.verdict) > 0 || own.verdict == .notTested && b.verdict != .notTested { results[id] = b }
         }
         for (id, m) in map.manual { results[id] = Result(verdict: m.verdict, reason: m.note.isEmpty ? "Decided by you." : "Decided by you: \(m.note)", date: m.date, byHand: true) }
         let rank = Dictionary(map.chains.map { ($0.id, $0.rank) }, uniquingKeysWith: { a, _ in a })

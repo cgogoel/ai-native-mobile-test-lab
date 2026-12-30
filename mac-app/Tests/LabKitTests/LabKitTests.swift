@@ -194,21 +194,34 @@ final class LabKitTests: XCTestCase {
         for i in bad.pieces.indices { bad.pieces[i].condition += " </script><!-- ]]> \u{0} *x* [a](b) | c\nnext line"; bad.pieces[i].title += " | <i>" }
         for i in bad.chains.indices { bad.chains[i].title += " <x> | y" }
         for (name, m, r) in [("example", AttackMap.example, run(.example) { $0 % 3 == 0 ? .partial : .validated }), ("valid", AttackMap.example, run(.example) { _ in .validated }), ("bad", bad, run(bad) { Verdict.allCases[$0 % 5] })] {
-            let s = PathState(m, runs: [r]), x = PathExport(s, runs: [r]); XCTAssertEqual(x.files.map { ($0.name as NSString).pathExtension }, ["html", "md", "svg"])
+            let s = PathState(m, runs: [r]), x = PathExport(s, runs: [r]); XCTAssertEqual(x.files.map { ($0.name as NSString).pathExtension }, ["json", "html", "md", "svg"])
             if let out = ProcessInfo.processInfo.environment["EXPORT_DIR"] { for f in x.files { try f.data.write(to: URL(fileURLWithPath: out).appendingPathComponent(name + "." + (f.name as NSString).pathExtension)) } }
             XCTAssertFalse(x.html.contains("<script>alert")); XCTAssertEqual(x.html.components(separatedBy: "</script>").count, 2); XCTAssertTrue(x.html.contains("Validated")); XCTAssertTrue(x.html.contains("<svg "))
-            var same = m; same.files = []; let back = try XCTUnwrap(PathExport.embedded(x.files[0].data)); XCTAssertEqual(back.nodes, same.nodes); XCTAssertEqual(back.pieces, same.pieces); XCTAssertEqual(back.chains, same.chains); XCTAssertEqual(back.id, m.id)
+            var same = m; same.files = []; let back = try XCTUnwrap(PathExport.embedded(x.files[1].data)); XCTAssertEqual(back.nodes, same.nodes); XCTAssertEqual(back.pieces, same.pieces); XCTAssertEqual(back.chains, same.chains); XCTAssertEqual(back.id, m.id)
+            // The JSON brings back the paths and every result, on a Mac that has none of the tests
+            let j = try XCTUnwrap(PathExport.embedded(x.files[0].data)), there = PathState(j, runs: [])
+            XCTAssertEqual(j.pieces, same.pieces); XCTAssertEqual(j.chains, same.chains); XCTAssertEqual(j.edges, same.edges)
+            for p in m.pieces { XCTAssertEqual(there.verdict(p), s.verdict(p)); XCTAssertEqual(there.results[p.id]?.reason, s.results[p.id]?.reason); XCTAssertEqual(there.results[p.id]?.evidence, s.results[p.id]?.evidence) }
+            XCTAssertEqual(there.routes.map(\.standing), s.routes.map(\.standing)); XCTAssertEqual(there.results.values.first?.from, "Test: Path <test> & more")
+            // Without this app's own part it's still the documented layout
+            var plain = try XCTUnwrap(JSONSerialization.jsonObject(with: x.files[0].data) as? [String: Any]); plain["test_lab"] = nil
+            let other = try AttackMap.read(JSONSerialization.data(withJSONObject: plain), fileName: "x.json"); XCTAssertEqual(other.nodes.count, m.nodes.count); XCTAssertEqual(other.edges.count, m.edges.count); XCTAssertEqual(other.chains.map(\.id), m.chains.map(\.id)); XCTAssertEqual(other.pieces.count, m.pieces.count)
             // Read as an ordinary report, the Markdown gives the same graph and paths
-            let md = try AttackMap.read(x.files[1].data, fileName: "x.md"); XCTAssertEqual(md.nodes.count, m.nodes.count); XCTAssertEqual(md.edges.count, m.edges.count); XCTAssertEqual(Set(md.chains.map(\.id)), Set(m.chains.map(\.id))); XCTAssertEqual(md.pieces.count, m.pieces.count)
-            XCTAssertEqual(md.app, m.app); XCTAssertEqual(PathExport.origin(x.files[1].data), m.id)
+            let md = try AttackMap.read(x.files[2].data, fileName: "x.md"); XCTAssertEqual(md.nodes.count, m.nodes.count); XCTAssertEqual(md.edges.count, m.edges.count); XCTAssertEqual(Set(md.chains.map(\.id)), Set(m.chains.map(\.id))); XCTAssertEqual(md.pieces.count, m.pieces.count)
+            XCTAssertEqual(md.app, m.app); XCTAssertEqual(PathExport.origin(x.files[2].data), m.id)
         }
         XCTAssertEqual(PathExport.wrap("com.example.a.very.long.class.name.that.goes.on.and.on.Forever", 160, lines: 2).count, 2); XCTAssertEqual(PathExport.wrap("", 100, lines: 2), []); XCTAssertEqual(PathExport.wrap("Short", 100, lines: 2), ["Short"])
         let a = await connected(DemoTransport(delay: 0.01)), b = await connected(DemoTransport(delay: 0.01)); a.save(.example)
         let one = try XCTUnwrap(a.export(.example, to: dir)), two = try XCTUnwrap(a.export(.example, to: dir)); XCTAssertNotEqual(one, two); XCTAssertNil(a.message)
-        let files = try FileManager.default.contentsOfDirectory(at: one, includingPropertiesForKeys: nil); XCTAssertEqual(files.count, 3)
+        let files = try FileManager.default.contentsOfDirectory(at: one, includingPropertiesForKeys: nil); XCTAssertEqual(files.count, 4)
         // Both files of an export are one map, on another Mac and on this one
         let id = await b.importPaths(files.filter { $0.pathExtension != "svg" }); XCTAssertEqual(id, AttackMap.example.id); XCTAssertEqual(b.maps.count, 1); XCTAssertNil(b.message); XCTAssertEqual(b.maps[0].pieces, AttackMap.example.pieces)
         await a.importPaths(files.filter { $0.pathExtension == "md" }); XCTAssertEqual(a.maps.count, 1)
+        // Importing onto a Mac that has the paths adds the results. What's decided there counts before them
+        var decided = AttackMap.example; decided.manual["I1"] = .init(verdict: .validated, note: "seen in code"); let made = try XCTUnwrap(a.export(decided, to: dir)), json = made.appendingPathComponent(made.lastPathComponent.replacingOccurrences(of: #"-\d+$"#, with: "", options: .regularExpression) + ".json")
+        let I1 = try XCTUnwrap(decided.pieces.first { $0.id == "I1" }); XCTAssertEqual(PathState(b.maps[0], runs: []).verdict(I1), .notTested)
+        await b.importPaths([json]); XCTAssertEqual(b.maps.count, 1); XCTAssertNil(b.message); XCTAssertEqual(PathState(b.maps[0], runs: []).verdict(I1), .validated); XCTAssertEqual(PathState(b.maps[0], runs: []).results["I1"]?.reason, "Decided by a person: seen in code")
+        var own = b.maps[0]; own.manual["I1"] = .init(verdict: .notReproduced, note: "no"); XCTAssertEqual(PathState(own, runs: []).verdict(I1), .notReproduced)
     }
     func testReceivers() {
         let info = JSONValue.parse(#"{"exposed":[{"kind":"receiver","name":"com.x.ShowReceiver"},{"kind":"receiver","name":"com.x.WipeReceiver"}]}"#)!, box = BoxFeatures(probe: true)

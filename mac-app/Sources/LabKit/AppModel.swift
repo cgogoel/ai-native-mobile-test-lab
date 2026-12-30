@@ -173,7 +173,7 @@ struct Settings: Codable {
             try JSONEncoder().encode(m).write(to: pathFolder.appendingPathComponent(m.id + ".json"), options: .atomic)
         } catch { message = "Couldn't save the attack paths: \(error.localizedDescription)" }
     }
-    /// The paths with their results, as a page, Markdown and a picture, in a folder of their own. Returns the folder.
+    /// The paths with their results, as a page, Markdown, a picture and JSON, in a folder of their own. Returns the folder.
     @discardableResult public func export(_ m: AttackMap, to folder: URL? = nil) -> URL? {
         guard let d = folder ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return nil }
         let x = PathExport(PathState(m, runs: runs), runs: runs)
@@ -196,14 +196,18 @@ struct Settings: Codable {
             let access = u.startReading(); defer { if access { u.stopReading() } }
             return (u.lastPathComponent, Result { try Data(contentsOf: u) })
         } }
-        // Pages first: the Markdown next to one says less
-        let ordered = read.sorted { a, b in a.0.lowercased().hasSuffix("html") && !b.0.lowercased().hasSuffix("html") }
+        // The files that hold everything first: the Markdown next to them says less
+        func whole(_ n: String) -> Bool { ["json", "html"].contains((n.lowercased() as NSString).pathExtension) }
+        let ordered = read.sorted { whole($0.0) && !whole($1.0) }
         var problems: [String] = [], shown: String?, pages: [(String, Data, app: String, rows: [JSONValue])] = []
         for (name, r) in ordered {
             do {
                 let d = try r.get()
                 // One this app exported. Its files belong together, so any of them leads to the same map
-                if let m = await offMain({ PathExport.embedded(d) }) { if !maps.contains(where: { $0.id == m.id }) { save(m) }; shown = m.id; continue }
+                if let m = await offMain({ PathExport.embedded(d) }) {
+                    if var own = maps.first(where: { $0.id == m.id }) { own.bring(m.brought); save(own) } else { save(m) }
+                    shown = m.id; continue
+                }
                 if let id = PathExport.origin(d), maps.contains(where: { $0.id == id }) { shown = id; continue }
                 if let t = await offMain({ AttackMap.triage(d) }) { pages.append((name, d, t.app, t.rows)); continue }
                 let m = try await offMain { try AttackMap.read(d, fileName: name) }

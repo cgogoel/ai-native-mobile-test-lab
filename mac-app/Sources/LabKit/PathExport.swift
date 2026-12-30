@@ -1,7 +1,8 @@
 import Foundation
 
 /// A report's attack paths and what tests have shown, as files to keep or share: a page for any browser, Markdown with
-/// the graph in it, and the graph as a picture that can be scaled. All three say the same, and stand on their own.
+/// the graph in it, the graph as a picture that can be scaled, and JSON for importing again and for other tools. All
+/// say the same, and stand on their own.
 public struct PathExport: Sendable {
     let s: PathState, date: Date
     /// The tests behind the results, by id, for their names.
@@ -13,7 +14,7 @@ public struct PathExport: Sendable {
         base = (t.isEmpty ? "app" : String(t.prefix(60))) + "-attack-paths"
     }
     public var files: [(name: String, data: Data)] {
-        [(base + ".html", Data(html.utf8)), (base + ".md", Data(markdown.utf8)), (base + ".svg", Data(("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + svg).utf8))]
+        [(base + ".json", json), (base + ".html", Data(html.utf8)), (base + ".md", Data(markdown.utf8)), (base + ".svg", Data(("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + svg).utf8))]
     }
 
     // MARK: Shared
@@ -43,7 +44,19 @@ public struct PathExport: Sendable {
     }
     private func standing(_ r: PathState.Route?) -> String { r?.summary ?? "Nothing proven yet" }
     private func why(_ p: AttackMap.Piece) -> String { s.results[p.id]?.reason ?? (p.finding.check == nil ? "The lab has no check that can show this." : "Not tested yet.") }
-    private func test(_ p: AttackMap.Piece) -> String { s.results[p.id].map { $0.byHand ? "Decided by a person" : $0.run.flatMap { tests[$0] }.map { "Test: " + $0 } ?? "" } ?? "" }
+    private func test(_ p: AttackMap.Piece) -> String { s.results[p.id].map(source) ?? "" }
+    private func source(_ r: PathState.Result) -> String { r.byHand ? "Decided by a person" : (r.run.flatMap { tests[$0] }.map { "Test: " + $0 } ?? r.from ?? "") }
+    /// The map as another Mac gets it: with the results, and without the files it was read from.
+    private var carried: AttackMap {
+        var m = s.map; m.files = []; m.manual = [:]
+        m.brought = s.results.mapValues { r in
+            var r = r; r.from = source(r).isEmpty ? nil : source(r)
+            if r.byHand { r.reason = r.reason.replacingOccurrences(of: "Decided by you", with: "Decided by a person") }
+            return r
+        }
+        if m.brought?.isEmpty == true { m.brought = nil }
+        return m
+    }
     private func route(_ r: PathState.Route?) -> String { (r?.nodes ?? []).compactMap { s.map.node($0)?.title }.joined(separator: " → ") }
 
     // MARK: Picture
@@ -151,8 +164,7 @@ public struct PathExport: Sendable {
             o.append("</section>")
         }
         o += ["</main>", "<footer>", "<p class=\"soft\">Validated means a test showed it on a phone. Attacker positions are assumed, not tested. Made with Test Lab, which can import this page again.</p>", "</footer>"]
-        // For importing it again. Results stay with the tests, so they aren't in it
-        var carried = m; carried.files = []; carried.manual = [:]
+        // For importing it again
         if let d = try? JSONEncoder().encode(carried), let j = String(data: d, encoding: .utf8) { o.append("<script type=\"application/json\" id=\"test-lab-map\">\(j.replacingOccurrences(of: "<", with: "\\u003c"))</script>") }
         return (o + ["</body>", "</html>"]).joined(separator: "\n") + "\n"
     }
@@ -169,8 +181,57 @@ public struct PathExport: Sendable {
     @media print{body{max-width:none;padding:0}section{break-inside:auto}.pieces li,tr{break-inside:avoid}}
 
     """
-    /// The map inside a page this app exported.
+    // MARK: JSON
+
+    /// The layout docs/attack-paths.md describes, with the results added, and under "test_lab" the whole map as this app keeps it.
+    var json: Data {
+        let m = s.map, day = ISO8601DateFormatter()
+        func result(_ p: AttackMap.Piece) -> [String: Any] {
+            let r = s.results[p.id]; var o: [String: Any] = ["verdict": s.verdict(p).rawValue, "reason": why(p), "evidence": r?.evidence ?? []]
+            if let d = r?.date { o["date"] = day.string(from: d) }
+            if !test(p).isEmpty { o["source"] = test(p) }
+            return o
+        }
+        var used = Set(m.nodes.compactMap(\.number)), rank: [String: Int] = [:]
+        for x in m.nodes where x.kind == .issue {
+            let k = x.number.flatMap { n in rank.values.contains(n) ? nil : n } ?? (1...).first { !used.contains($0) }!
+            used.insert(k); rank[x.id] = k
+        }
+        var o: [String: Any] = ["app": ["name": m.title, "package": m.app, "version": m.version], "exported": day.string(from: date),
+                                "summary": ["paths": m.chains.count, "paths_validated": valid, "pieces": m.pieces.count, "validated": count(.validated), "partial": count(.partial), "not_reproduced": count(.notReproduced), "inconclusive": count(.inconclusive), "not_tested": count(.notTested)]]
+        o["findings"] = m.nodes.filter { $0.kind == .issue }.map { x -> [String: Any] in
+            let p = m.pieces.first { $0.id == x.id }
+            var f: [String: Any] = ["id": x.id, "rank": rank[x.id]!, "title": x.name, "gives": x.gives, "validation_status": s.verdict(node: x.id).title]
+            if let p { f["root_cause"] = p.condition; f["evidence"] = p.source; f["component"] = p.finding.locations.first ?? ""; f["severity"] = p.finding.severity.title; f["result"] = result(p) }
+            return f
+        }
+        o["graph"] = ["nodes": m.nodes.map { x -> [String: Any] in
+            var n: [String: Any] = ["id": x.id, "kind": ["entry": "attacker", "issue": "finding", "goal": "objective"][x.kind.rawValue]!, "label": x.name, "zone": x.zone]
+            if x.kind == .issue { n["finding"] = x.id; n["rank"] = rank[x.id]! }
+            return n
+        }, "edges": m.edges.map { e -> [String: Any] in
+            var x: [String: Any] = ["from": e.from, "to": e.to, "relationship": e.label]; if let c = e.chains { x["chains"] = c }; return x
+        }]
+        o["chains"] = m.chains.map { c -> [String: Any] in
+            let best = s.best(c.id)
+            var x: [String: Any] = ["id": c.id, "rank": c.rank, "short": c.title, "links": c.issues, "impact_level": c.impact, "feasibility": c.feasibility, "status": standing(best), "best_way": best?.nodes ?? []]
+            if let g = c.goal { x["objective_node"] = g }
+            for (label, key) in [("Summary", "summary"), ("Prerequisites", "prerequisites"), ("Attack sequence", "sequence"), ("Final impact", "impact"), ("Still to show", "hand_off"), ("Detection", "detection")] { if let t = c.note(label) { x[key] = t } }
+            return x
+        }
+        o["validation_plan"] = m.pieces.filter(\.isHandOff).map { p -> [String: Any] in
+            ["chain": p.chain ?? "", "transition": p.title, "condition": p.condition, "evidence_source": p.source, "possible_if": p.possibleIf, "control_holds_if": p.holdsIf, "status": s.verdict(p).title, "finding": p.node, "result": result(p)]
+        }
+        if let d = try? JSONEncoder().encode(carried), let whole = try? JSONSerialization.jsonObject(with: d) { o["test_lab"] = ["format": 1, "map": whole] }
+        return (try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+    }
+
+    /// The map inside a page or JSON file this app exported.
     static func embedded(_ d: Data) -> AttackMap? {
+        if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            guard let whole = (o["test_lab"] as? [String: Any])?["map"], let m = try? JSONSerialization.data(withJSONObject: whole) else { return nil }
+            return try? JSONDecoder().decode(AttackMap.self, from: m)
+        }
         guard let t = String(data: d, encoding: .utf8), let a = t.range(of: "id=\"test-lab-map\">"), let b = t.range(of: "</script>", range: a.upperBound..<t.endIndex) else { return nil }
         return try? JSONDecoder().decode(AttackMap.self, from: Data(t[a.upperBound..<b.lowerBound].utf8))
     }
