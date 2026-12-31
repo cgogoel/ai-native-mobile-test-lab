@@ -334,8 +334,10 @@ extension Dictionary where Key == String, Value == Set<String> {
     public private(set) var text = ""
     @ObservationIgnored private var held = ""
     @ObservationIgnored private var waiting = false
+    /// Characters that ever came in. The text itself is only there for a moment.
+    @ObservationIgnored private(set) var received = 0
     func add(_ s: String) {
-        held += s
+        held += s; received += s.count
         guard !waiting else { return }
         waiting = true
         Task {

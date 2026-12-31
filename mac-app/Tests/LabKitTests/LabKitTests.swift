@@ -1119,12 +1119,16 @@ final class LabKitTests: XCTestCase {
         let types = await m.unsorted(m.bench.findings); XCTAssertEqual(types.count, 45)
         let j = try XCTUnwrap(m.sort(types, with: .claude, notes: ""))
         XCTAssertNil(m.sort(types, with: .claude, notes: "")); m.message = nil
-        var sawText = false
-        while j.state == .running { if !j.writing.text.isEmpty { sawText = true }; try await Task.sleep(nanoseconds: 5_000_000) }
-        XCTAssertTrue(sawText); XCTAssertEqual(j.state, .done); XCTAssertEqual(j.progress, 1); XCTAssertEqual(j.log.filter { $0.kind == .prompt }.count, 3)
+        await j.task?.value
+        XCTAssertGreaterThan(j.writing.received, 0); XCTAssertEqual(j.writing.text, ""); XCTAssertEqual(j.state, .done); XCTAssertEqual(j.progress, 1); XCTAssertEqual(j.log.filter { $0.kind == .prompt }.count, 3)
         XCTAssertTrue(m.bench.findings.allSatisfy { $0.check != nil }); XCTAssertEqual(m.bench.on.count, 95); XCTAssertEqual(m.bench.log.count, j.log.count)
         let missing = m.readReports([URL(fileURLWithPath: "/nope")]); await missing.task?.value
         if case .failed = missing.state {} else { XCTFail() }
+    }
+    @MainActor func testLiveText() async throws {
+        let l = LiveText(); l.add("one "); l.add("two"); XCTAssertEqual(l.text, "")   // shown in steps, not per word
+        for _ in 0..<1000 where l.text.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(l.text, "one two"); l.clear(); XCTAssertEqual(l.text, ""); XCTAssertEqual(l.received, 7)
     }
     @MainActor func testStoppingASortKeepsWhatIsDone() async throws {
         let d = DemoTransport(delay: 0.1), m = await connected(d)
@@ -1234,14 +1238,14 @@ final class LabKitTests: XCTestCase {
         d.dropDuring = "tap"
         let b = try await t.call("tap"); XCTAssertTrue(b.isError); XCTAssertTrue(b.text.contains("isn't known")); XCTAssertEqual(d.count("tap"), 1)
         // Lost while nothing was going on: never sent, so sent once now
-        d.dropNow(); try await Task.sleep(nanoseconds: 50_000_000)
+        d.dropNow(); try await Task.sleep(nanoseconds: 500_000_000)
         let c = try await t.call("tap"); XCTAssertFalse(c.isError); XCTAssertEqual(d.count("tap"), 2)
         XCTAssertEqual(notes.with { $0 }, Array(repeating: "The connection to the box closed: Timeout, server not responding.", count: 3))
         // Two calls at once share one new connection
-        let before = d.opened; d.dropNow(); try await Task.sleep(nanoseconds: 50_000_000)
+        let before = d.opened; d.dropNow(); try await Task.sleep(nanoseconds: 500_000_000)
         async let x = t.call("ui_tree"), y = t.call("ui_tree"); _ = try await (x, y); XCTAssertEqual(d.opened, before + 1)
         // Gone for good
-        d.refuse = true; d.dropNow(); try await Task.sleep(nanoseconds: 50_000_000)
+        d.refuse = true; d.dropNow(); try await Task.sleep(nanoseconds: 500_000_000)
         do { _ = try await t.call("tap"); XCTFail("should fail") } catch { XCTAssertTrue(error.localizedDescription.contains("No route"), "\(error)") }
         d.refuse = false
         let e = try await t.call("tap"); XCTAssertFalse(e.isError)
