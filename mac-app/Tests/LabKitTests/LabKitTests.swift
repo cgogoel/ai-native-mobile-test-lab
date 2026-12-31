@@ -160,6 +160,11 @@ final class LabKitTests: XCTestCase {
         await m.check(asked: false); XCTAssertEqual(m.release?.version.text, "1.1.0"); XCTAssertFalse(m.showing)
         let again = AppUpdate(updater: updater(good), current: "1.0.0", settings: s, quit: {}); await again.check(asked: false); XCTAssertEqual(again.state, .idle)   // once a day
         await again.check(asked: true); XCTAssertTrue(again.showing); XCTAssertNotNil(again.release)
+        // The window has to be closed before the app quits: macOS refuses to quit while it's open
+        let open = Locked([Bool]()); var whole: AppUpdate?
+        whole = AppUpdate(updater: updater(good), current: "1.0.0", settings: s, quit: { open.with { $0.append(whole!.showing) } })
+        await whole!.check(asked: true); XCTAssertTrue(whole!.showing); await whole!.install(); XCTAssertEqual(open.with { $0 }, [false]); XCTAssertEqual(whole!.state, .working("Restarting…"))
+        try files.removeItem(at: app)   // or it would be opened once the tests end
         XCTAssertNil(Updater(app: app, info: ["CFBundleShortVersionString": "1.0.0", "CFBundleIdentifier": id, "TLUpdateKey": ""]))
         XCTAssertNil(AppRelease.read(Data(#"{"tag_name":"v2.0.0","html_url":"https://github.com/x","assets":[{"name":"Test-Lab.zip","browser_download_url":"https://evil.example/z"},{"name":"Test-Lab.zip.json","browser_download_url":"https://github.com/p"}]}"#.utf8)))
     }

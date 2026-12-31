@@ -120,6 +120,8 @@ public struct Updater: Sendable {
     public func reopen() throws {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"", "sh", String(ProcessInfo.processInfo.processIdentifier), app.path]
+        // Whoever started this process may wait for its output to end, so the helper mustn't hold on to it
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try p.run()
     }
 
@@ -131,7 +133,10 @@ public struct Updater: Sendable {
     static let download: @Sendable (URL, Int) async throws -> Data = { u, most in
         var q = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60); q.setValue("TestLab", forHTTPHeaderField: "User-Agent")
         let (d, r): (Data, URLResponse)
-        do { (d, r) = try await URLSession.shared.data(for: q) } catch { throw LabError("GitHub couldn't be reached: \(error.localizedDescription)") }
+        // The time allowed above is between two pieces. This one is for all of it
+        let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForResource = 900
+        let session = URLSession(configuration: c); defer { session.finishTasksAndInvalidate() }
+        do { (d, r) = try await session.data(for: q) } catch { throw LabError("GitHub couldn't be reached: \(error.localizedDescription)") }
         let code = (r as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw LabError(code == 403 || code == 429 ? "GitHub is limiting requests from this network. Try again in an hour." : "GitHub answered with \(code).") }
         guard d.count <= most else { throw LabError("The download is larger than it should be.") }
@@ -189,6 +194,9 @@ public struct Updater: Sendable {
             state = .working("Installing…")
             try updater.install(new)
             try updater.reopen()
+            state = .working("Restarting…")
+            // macOS doesn't let an app quit while a sheet is open, and this one shows the update
+            showing = false; try? await Task.sleep(nanoseconds: 500_000_000)
             quit()
         } catch { state = .failed(error.localizedDescription) }
     }

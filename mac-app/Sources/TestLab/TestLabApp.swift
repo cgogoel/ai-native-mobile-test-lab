@@ -8,7 +8,7 @@ import LabKit
     @State private var update: AppUpdate
     init() {
         let info = Bundle.main.infoDictionary ?? [:]
-        _update = State(initialValue: AppUpdate(updater: Updater(app: Bundle.main.bundleURL, info: info), current: info["CFBundleShortVersionString"] as? String ?? "?", quit: { NSApplication.shared.terminate(nil) }))
+        _update = State(initialValue: AppUpdate(updater: Updater(app: Bundle.main.bundleURL, info: info), current: info["CFBundleShortVersionString"] as? String ?? "?", quit: leave))
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         _model = State(initialValue: AppModel(base: support.appendingPathComponent("TestLab"), secrets: Keychain()))
     }
@@ -25,6 +25,17 @@ import LabKit
             JobWindow(id: id.wrappedValue).environment(model).tint(Color.lab).frame(minWidth: 520, minHeight: 420)
         }
     }
+}
+
+/// Quits, whatever is open. An update is waiting for this process to end, so it can't be left hanging.
+@MainActor func leave() {
+    let app = NSApplication.shared
+    for w in app.windows { w.preventsApplicationTerminationWhenModal = false }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {   // only gets here if macOS still refused
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: app)
+        exit(0)
+    }
+    app.terminate(nil)
 }
 
 @MainActor @Observable final class Navigation {
